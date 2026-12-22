@@ -147,6 +147,21 @@ pi -e /path/to/pi-vctx/src/index.ts
 
 ---
 
+## Linking in OMP
+
+Link this checkout into OMP's global extensions directory. A new OMP process loads the current TypeScript source directly; no build or package update is required. OMP 19.8.6's `/reload keep` refreshes context, not extension code.
+
+```bash
+mkdir -p ~/.omp/agent/extensions
+ln -s "$PWD" ~/.omp/agent/extensions/pi-vctx
+```
+
+The OMP status line leads with estimated tokens saved. On wider terminals it also shows folded outputs, pins, and warm prefix reuse when available. Reuse estimates come from matching request prefixes, not provider billing. Local mode omits reuse and pricing. Run `/vctx status` for the full breakdown.
+
+Check `/vctx status` for the effective OMP threshold. Refs and metrics live under the active agent directory (normally `~/.omp/agent/vctx/`), not in each checkout. OMP keeps manual compaction, overflow retries and native fallback when folding cannot free enough space. Unless explicitly configured, speculative and idle compaction, superseded-read pruning and uneventful-result removal are off, and cache warming uses keepalive. These defaults apply in memory, not to your config file.
+
+---
+
 ## License
 
 [MIT](./LICENSE) © 2026 nethangabrielb
