@@ -232,22 +232,8 @@ export function shouldFlushApi(
 
   // Enforce minBatchTokens BEFORE the 0.78 safety ceiling so hovering near the ceiling
   // never degenerates into 1-item-per-turn rolling cache thrashing.
-  // Imminent overflow (>= 95% of fixed KV window): bypass minBatchTokens so local rigs
-  // never hit hard KV overflow when only small cold payloads remain.
-  if (contextWindow > 0 && totalTokens >= contextWindow * 0.95) {
-    return {
-      shouldFlush: true,
-      mode: "local",
-      reason: "local_high_water",
-      coldTokensB,
-      suffixTokensS: 0,
-      totalTokens,
-      contextWindow,
-      expectedSavings: 0,
-      recomputePenalty: 0,
-    };
-  }
-
+  // (The >= 0.95 imminent-overflow bypass is handled above; the local-mode
+  // equivalent lives in shouldFlushLocal.)
   if (coldTokensB < config.minBatchTokens) {
     return {
       shouldFlush: false,

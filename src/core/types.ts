@@ -199,6 +199,7 @@ export interface PageInResult {
   faultRecorded: boolean;
   truncated?: boolean;
   nextStartLine?: number;
+  nextByteOffset?: number;
   checkpoint?: EngineCheckpoint;
 }
 

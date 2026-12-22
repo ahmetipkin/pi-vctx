@@ -4,6 +4,7 @@ import {
   closeSync,
   constants as fsConstants,
   fstatSync,
+  linkSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -82,6 +83,9 @@ export function ensureSafeDirectoryChain(baseDir: string, relativeSegments: read
   assertNotSymlinkParentIfPiDir(baseDir);
   try {
     assertNotSymlinkDir(baseDir);
+    // Repair modes on pre-existing directories too (e.g. stores created
+    // before hardening / under a permissive umask), not only new ones.
+    tryChmod(baseDir, DIR_MODE);
   } catch (err) {
     if (!isNodeError(err, "ENOENT")) {
       throw err;
@@ -98,6 +102,7 @@ export function ensureSafeDirectoryChain(baseDir: string, relativeSegments: read
     current = path.join(current, segment);
     try {
       assertNotSymlinkDir(current);
+      tryChmod(current, DIR_MODE);
     } catch (err) {
       if (!isNodeError(err, "ENOENT")) {
         throw err;
@@ -192,6 +197,8 @@ export function appendLineSafeNoFollow(
     if (!fdStat.isFile()) {
       throw new Error(`Refusing to append to non-regular file "${filePath}".`);
     }
+    // The open mode above only applies on creation; repair pre-existing files.
+    tryChmod(filePath, FILE_MODE);
     writeFileSync(fd, line, "utf8");
   } finally {
     closeSync(fd);
@@ -383,6 +390,8 @@ export interface StoredRefReadResult {
   endLine: number;
   truncated?: boolean;
   nextStartLine?: number;
+  /** Byte offset into `nextStartLine` for the next page (long-line resume). */
+  nextByteOffset?: number;
   error?: string;
 }
 
@@ -392,6 +401,8 @@ export interface WriteRefOptions {
 
 export interface ReadRefOptions {
   maxBytes?: number;
+  /** Byte offset into the `startLine` line (long-line resume). */
+  startByteOffset?: number;
 }
 
 export class VirtualContextStore {
@@ -461,7 +472,35 @@ export class VirtualContextStore {
       closeSync(fd);
       fd = undefined;
       tryChmod(tempPath, FILE_MODE);
-      renameSync(tempPath, targetPath);
+      if (!options.allowOverwrite) {
+        // Atomic no-overwrite claim: linkSync fails with EEXIST if another
+        // writer already published this refId, whereas renameSync would
+        // silently replace it. Re-verify the chain just before claiming.
+        ensureSafeDirectoryChain(this.storageRoot, [this.sanitizedSessionId, "refs"]);
+        try {
+          linkSync(tempPath, targetPath);
+        } catch (err) {
+          if (isNodeError(err, "EEXIST")) {
+            throw new Error(`Reference "${refId}" already exists on disk at "${targetPath}".`);
+          }
+          throw err;
+        }
+        unlinkSync(tempPath);
+      } else {
+        // Re-verify the target is not a symlink immediately before replacing
+        // it, narrowing the check/use window on the overwrite path.
+        try {
+          const targetStat = lstatSync(targetPath);
+          if (targetStat.isSymbolicLink() || !targetStat.isFile()) {
+            throw new Error(`Refusing to overwrite symlink or non-regular file "${targetPath}".`);
+          }
+        } catch (err) {
+          if (!isNodeError(err, "ENOENT")) {
+            throw err;
+          }
+        }
+        renameSync(tempPath, targetPath);
+      }
     } catch (err) {
       if (fd !== undefined) {
         try {
@@ -587,7 +626,7 @@ export class VirtualContextStore {
       }
     }
 
-    return sliceTextLines(raw, startLine, endLine, options.maxBytes);
+    return sliceTextLines(raw, startLine, endLine, options.maxBytes, options.startByteOffset);
   }
 
   formatManifest(
@@ -613,7 +652,7 @@ export class VirtualContextStore {
       })
       .join("\n");
 
-    return sliceTextLines(raw, startLine, endLine, options.maxBytes);
+    return sliceTextLines(raw, startLine, endLine, options.maxBytes, options.startByteOffset);
   }
 
   /**
@@ -631,6 +670,9 @@ export class VirtualContextStore {
     }
     try {
       assertNotSymlinkDir(storageRoot);
+      // Same guard as ensureSafeDirectoryChain: a symlinked `.pi` parent
+      // would let pruning rmSync directories outside the workspace.
+      assertNotSymlinkParentIfPiDir(storageRoot);
     } catch {
       return 0;
     }
@@ -666,6 +708,23 @@ export class VirtualContextStore {
           }
         }
         if (nowMs - newestMtime > maxAgeMs) {
+          // Preserve any session dir that still holds archived refs: its Pi
+          // session/checkpoint may still resume and restore folded handles
+          // from those files. Only reclaim ref-less session dirs here.
+          let hasRefs = false;
+          try {
+            const refsStat = lstatSync(path.join(entryPath, "refs"));
+            if (!refsStat.isSymbolicLink() && refsStat.isDirectory()) {
+              hasRefs = readdirSync(path.join(entryPath, "refs")).some((name) =>
+                REF_FILENAME_PATTERN.test(name),
+              );
+            }
+          } catch {
+            // Missing/unreadable refs dir: treat as ref-less.
+          }
+          if (hasRefs) {
+            continue;
+          }
           rmSync(entryPath, { recursive: true, force: true });
           removed += 1;
         }
@@ -678,11 +737,36 @@ export class VirtualContextStore {
   }
 }
 
+/** Largest UTF-16 char index whose prefix is at most `byteOffset` UTF-8 bytes. */
+function charIndexAtByteOffset(text: string, byteOffset: number): number {
+  if (byteOffset <= 0) return 0;
+  if (Buffer.byteLength(text, "utf8") <= byteOffset) return text.length;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const mid = Math.ceil((low + high) / 2);
+    if (Buffer.byteLength(text.slice(0, mid), "utf8") <= byteOffset) {
+      low = mid;
+    } else {
+      high = mid - 1;
+    }
+  }
+  // Never land inside a surrogate pair.
+  if (low > 0) {
+    const lastCode = text.charCodeAt(low - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      low -= 1;
+    }
+  }
+  return low;
+}
+
 export function sliceTextLines(
   rawText: string,
   startLine?: number,
   endLine?: number,
   maxBytes?: number,
+  startByteOffset?: number,
 ): StoredRefReadResult {
   if (rawText.length === 0) {
     return {
@@ -720,20 +804,35 @@ export function sliceTextLines(
     };
   }
 
+  const initialOffset =
+    startByteOffset !== undefined && Number.isFinite(startByteOffset) && startByteOffset > 0
+      ? Math.floor(startByteOffset)
+      : 0;
+
   const outLines: string[] = [];
   let usedBytes = 0;
   let actualEnd = clampedStart - 1;
   let truncated = false;
+  let nextByteOffset: number | undefined;
 
   for (let lineNo = clampedStart; lineNo <= clampedEnd; lineNo++) {
-    const line = allLines[lineNo - 1]!;
+    let line = allLines[lineNo - 1]!;
+    let lineByteOffset = 0;
+    if (lineNo === clampedStart && initialOffset > 0) {
+      const charIdx = charIndexAtByteOffset(line, initialOffset);
+      lineByteOffset = Buffer.byteLength(line.slice(0, charIdx), "utf8");
+      line = line.slice(charIdx);
+    }
     const sepBytes = outLines.length > 0 ? 1 : 0;
     const lineBytes = Buffer.byteLength(line, "utf8");
 
     if (outLines.length === 0 && lineBytes > cap) {
-      outLines.push(truncateUtf8ToMaxBytes(line, cap));
+      const piece = truncateUtf8ToMaxBytes(line, cap);
+      outLines.push(piece);
       actualEnd = lineNo;
       truncated = true;
+      // Resume inside the same line; advancing past it would lose bytes.
+      nextByteOffset = lineByteOffset + Buffer.byteLength(piece, "utf8");
       break;
     }
 
@@ -747,7 +846,12 @@ export function sliceTextLines(
     actualEnd = lineNo;
   }
 
-  const nextStartLine = truncated && actualEnd < totalLines ? actualEnd + 1 : undefined;
+  const nextStartLine =
+    nextByteOffset !== undefined
+      ? clampedStart
+      : truncated && actualEnd < totalLines
+        ? actualEnd + 1
+        : undefined;
   return {
     found: true,
     text: outLines.join("\n"),
@@ -756,5 +860,6 @@ export function sliceTextLines(
     endLine: Math.max(clampedStart, actualEnd),
     truncated,
     nextStartLine,
+    nextByteOffset,
   };
 }
