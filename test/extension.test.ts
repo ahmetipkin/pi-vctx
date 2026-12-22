@@ -5,9 +5,11 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { VirtualContextStore } from "../src/core/store.ts";
+import * as presentation from "../src/omp-ui.ts";
 import piVctxExtension, {
   formatAutoFlushNotification,
   formatFlushReason,
+  registerVctx,
 } from "../src/index.ts";
 
 type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown;
@@ -35,6 +37,7 @@ interface MockHarnessOptions {
   cost?: { input: number; cacheRead: number; cacheWrite: number };
   branchEntries?: Array<{ type: string; customType?: string; data?: unknown }>;
   projectionMessages?: Array<Record<string, unknown>>;
+  ompThreshold?: number;
 }
 
 function createMockHarness(options: MockHarnessOptions) {
@@ -78,7 +81,7 @@ function createMockHarness(options: MockHarnessOptions) {
       cost: options.cost ?? { input: 3, cacheRead: 0.3, cacheWrite: 3.75 },
     },
     getSystemPrompt() {
-      return "You are a coding assistant.";
+      return options.ompThreshold ? ["First section", "Second section"] : "You are a coding assistant.";
     },
     sessionManager: {
       getSessionId() {
@@ -87,7 +90,7 @@ function createMockHarness(options: MockHarnessOptions) {
       getBranch() {
         return branchEntries;
       },
-      buildSessionProjection() {
+      [options.ompThreshold ? "buildSessionContext" : "buildSessionProjection"]() {
         return { messages: projectionMessages };
       },
     },
@@ -101,9 +104,20 @@ function createMockHarness(options: MockHarnessOptions) {
     },
   } as unknown as ExtensionContext;
 
-  piVctxExtension(pi);
+  const omp = {
+    storageRoot: path.join(options.cwd, "agent", "vctx"),
+    thresholdTokens: options.ompThreshold,
+    thresholdCompaction: false,
+    presentation,
+  };
+  if (options.ompThreshold) {
+    registerVctx(pi, omp);
+  } else {
+    piVctxExtension(pi);
+  }
 
   return {
+    omp,
     emit(eventName: string, event: unknown) {
       const handler = handlers.get(eventName);
       assert.ok(handler, `expected handler for ${eventName}`);
@@ -319,6 +333,70 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
       });
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("shows warm reuse only for API sessions in OMP", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "vctx-omp-display-"));
+    try {
+      for (const local of [true, false]) {
+        const harness = createMockHarness({
+          cwd, sessionId: local ? "local" : "api", hasUI: true, ompThreshold: 30_000,
+          ...(local && { provider: "llama.cpp", baseUrl: "http://127.0.0.1:8080/v1",
+            cost: { input: 0, cacheRead: 0, cacheWrite: 0 } }),
+        });
+        const request = { payload: { messages: [{ role: "user", content: "cached prefix" }] } };
+        harness.emit("before_provider_request", request);
+        harness.emit("before_provider_request", request);
+        await harness.runCommand("vctx", "status");
+        const message = harness.notifications.at(-1)!.message;
+        if (local) {
+          assert.doesNotMatch(message, /Reuse|Pricing/);
+          assert.doesNotMatch(harness.statuses.at(-1)!.text, /reuse/);
+        } else {
+          assert.match(message, /100\.0% warm/);
+          assert.match(harness.statuses.at(-1)!.text, /100% reuse/);
+        }
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("projects OMP context, restores refs and leaves manual and recovery compaction to the host", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "vctx-omp-"));
+    try {
+      const { messages, toolEvents } = buildFlushMessages(14, 120);
+      const harness = createMockHarness({
+        cwd, sessionId: "omp", hasUI: true, contextWindow: 100_000,
+        ompThreshold: 30_000, projectionMessages: messages,
+      });
+      harness.emit("session_start", {});
+      for (const event of toolEvents) harness.emit("tool_result", event);
+      await harness.runCommand("vctx", "status");
+      const ready = harness.notifications.at(-1)!.message;
+      assert.match(ready, /Window +30,?000 tokens/);
+      assert.match(harness.statuses.at(-1)!.text, /Ready/);
+      assert.doesNotMatch(ready, /Reuse|cache:--/);
+      // OMP's pre-compaction event has no reason, even for recovery attempts.
+      assert.equal(harness.emit("session_before_compact", {}), undefined);
+      const projected = harness.emit("context", { messages }) as { messages: unknown[] };
+      assert.match(JSON.stringify(projected.messages), /Paged out #obs_001/);
+      assert.doesNotMatch(JSON.stringify(messages), /Paged out/);
+      assert.match(harness.notifications.at(-1)!.message, /~[\d.]+k tokens saved · \d+ folded/);
+      assert.match(harness.statuses.at(-1)!.text, /~[\d.]+k saved/);
+      harness.omp.thresholdCompaction = true;
+      assert.deepEqual(harness.emit("session_before_compact", {}), { cancel: true });
+      harness.omp.thresholdCompaction = false;
+      assert.equal(harness.emit("session_before_compact", {}), undefined);
+      const paged = await harness.callTool("read_ref", { id: "obs_001" });
+      assert.match(paged.content[0]!.text, /file_1.ts line 1:/);
+      await harness.runCommand("vctx", "status");
+      assert.match(harness.notifications.at(-1)!.message, /1 pinned/);
+      await harness.runCommand("vctx", "flush");
+      assert.match(harness.notifications.at(-1)!.message, /No cold outputs to fold/);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
     }
   });
 
