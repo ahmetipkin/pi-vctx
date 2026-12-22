@@ -20,6 +20,9 @@
     "dist/src",
     "src"
   ],
+  "omp": {
+    "extensions": ["./src/omp.ts"]
+  },
   "pi": {
     "extensions": [
       "./src/index.ts"
