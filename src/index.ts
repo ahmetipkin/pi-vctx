@@ -16,6 +16,7 @@ import {
   type RuntimeContextInfo,
   type VctxMessageLike,
 } from "./core/index.ts";
+import type * as OmpPresentation from "./omp-ui.ts";
 
 const CHECKPOINT_ENTRY_TYPE = "vctx-checkpoint";
 const STATUS_KEY = "vctx";
@@ -152,6 +153,7 @@ interface OmpRuntime {
   storageRoot: string;
   thresholdTokens?: number;
   thresholdCompaction: boolean;
+  presentation: typeof OmpPresentation;
 }
 
 function resolveEffectiveContextWindow(pi: ExtensionAPI, ctx: ExtensionContext, omp?: OmpRuntime): number {
@@ -303,6 +305,10 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     const stats = engine.getStats();
     const m = meter.getStats();
     const mode = detectGateMode(runtimeFor(ctx), engine.config.mode);
+    if (omp) {
+      ctx.ui.setStatus(STATUS_KEY, omp.presentation.statusLine(stats, m, mode));
+      return;
+    }
     const cacheText = m.warmTurns > 0 ? formatPercent(m.warmCumulativeHitRate) : "--";
     ctx.ui.setStatus(
       STATUS_KEY,
@@ -392,11 +398,13 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
       updateStatusBar(ctx);
       if (ctx.hasUI) {
         ctx.ui.notify(
-          formatAutoFlushNotification(
-            projected.foldedInBatch,
-            projected.reclaimedTokens,
-            projected.gateDecision.reason,
-          ),
+          omp
+            ? omp.presentation.foldNotice(projected.foldedInBatch, projected.reclaimedTokens)
+            : formatAutoFlushNotification(
+                projected.foldedInBatch,
+                projected.reclaimedTokens,
+                projected.gateDecision.reason,
+              ),
           "info",
         );
       }
@@ -494,7 +502,9 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
 
     if (ctx.hasUI) {
       ctx.ui.notify(
-        `pi-vctx folded ${folded.foldedCount} cold tool result(s) (~${folded.reclaimedTokens.toLocaleString()} tokens), skipping LLM compaction.`,
+        omp
+          ? omp.presentation.foldNotice(folded.foldedCount, folded.reclaimedTokens)
+          : `pi-vctx folded ${folded.foldedCount} cold tool result(s) (~${folded.reclaimedTokens.toLocaleString()} tokens), skipping LLM compaction.`,
         "info",
       );
     }
@@ -566,6 +576,14 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
           const effectiveC = runtime.cachePriceRatio ?? active.config.cachePriceRatio;
           const effectiveW = runtime.cacheWriteMultiplier ?? 1.0;
           const effectiveMinBatch = runtime.minBatchTokens ?? active.config.minBatchTokens;
+          if (omp) {
+            const message = omp.presentation.statusDetails(ctx, {
+              stats, meter: m, mode, window: runtime.contextWindow, minBatch: effectiveMinBatch,
+              readRatio: effectiveC, writeRatio: effectiveW, priceSource: pricing.source,
+            });
+            ctx.ui.notify(message, "info");
+            return;
+          }
           const lines = [
             `pi-vctx status (session ${stats.sessionId})`,
             `  mode: ${mode} (configured: ${stats.mode}) | window: ${runtime.contextWindow.toLocaleString()} | minBatch: ${effectiveMinBatch.toLocaleString()}`,
@@ -588,14 +606,16 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
             runtimeFor(ctx),
           );
           if (!folded.didFlush || !folded.checkpoint) {
-            ctx.ui.notify("pi-vctx: no eligible cold tool outputs to fold.", "info");
+            ctx.ui.notify(omp ? "◇ VCTX · No cold outputs to fold" : "pi-vctx: no eligible cold tool outputs to fold.", "info");
             return;
           }
           pendingFlushForMeter = true;
           pi.appendEntry(CHECKPOINT_ENTRY_TYPE, folded.checkpoint);
           updateStatusBar(ctx);
           ctx.ui.notify(
-            `pi-vctx flushed ${folded.foldedCount} tool result(s), reclaiming ~${folded.reclaimedTokens.toLocaleString()} tokens.`,
+            omp
+              ? omp.presentation.foldNotice(folded.foldedCount, folded.reclaimedTokens)
+              : `pi-vctx flushed ${folded.foldedCount} tool result(s), reclaiming ~${folded.reclaimedTokens.toLocaleString()} tokens.`,
             "info",
           );
           return;
