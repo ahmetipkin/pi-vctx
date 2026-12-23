@@ -6,9 +6,7 @@ on:
       - "v*"
 
 permissions:
-  contents: write
-  issues: read
-  pull-requests: read
+  contents: read
 
 jobs:
   verify:
@@ -26,9 +24,22 @@ jobs:
       - name: Typecheck, test, and build
         run: npm run typecheck && npm test && npm run build
 
+      - name: Pack verified build
+        run: npm pack --ignore-scripts
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: npm-package
+          path: pi-vctx-*.tgz
+          if-no-files-found: error
+
   release:
     needs: verify
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      issues: read
+      pull-requests: read
     steps:
       - uses: actions/checkout@v4
         with:
@@ -195,4 +206,24 @@ jobs:
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${{ github.ref_name }}" --title "${{ github.ref_name }}" --notes-file release-notes.md
+          CURRENT_TAG: ${{ github.ref_name }}
+        run: gh release create "$CURRENT_TAG" --title "$CURRENT_TAG" --notes-file release-notes.md
+
+  publish:
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: npm-package
+
+      - name: Publish verified tarball to npm via OIDC
+        run: npm publish ./pi-vctx-*.tgz --access public --provenance --ignore-scripts

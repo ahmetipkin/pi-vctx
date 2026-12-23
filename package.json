@@ -2,6 +2,10 @@
   "name": "pi-vctx",
   "version": "0.2.0",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/nethangabrielb/pi-vctx.git"
+  },
   "description": "Cache-safe Virtual Context Engine for @earendil-works/pi-coding-agent with standalone Pi-agnostic core.",
   "type": "module",
   "main": "./dist/src/index.js",
