@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import {
+import fs, {
   chmodSync,
   existsSync,
   mkdirSync,
@@ -11,6 +11,7 @@ import {
   utimesSync,
   writeFileSync,
 } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -189,6 +190,27 @@ describe("VirtualContextStore security, immutability, and bounds", () => {
       assert.equal(recentStore.readRef("obs_001").found, true);
       assert.equal(readFileSync(path.join(outsideDir, "keep.txt"), "utf8"), "keep");
     } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("still archives without overwriting where hard links are unsupported", () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-nolink-"));
+    const { linkSync } = fs;
+    fs.linkSync = () => {
+      throw Object.assign(new Error("operation not permitted"), { code: "EPERM" });
+    };
+    syncBuiltinESMExports();
+    try {
+      const store = new VirtualContextStore(path.join(tempDir, "vctx"), "nolink");
+      store.writeRef("obs_001", "first");
+      assert.throws(() => store.writeRef("obs_001", "second"), /already exists/);
+      assert.equal(store.readRef("obs_001").text, "first");
+      assert.deepEqual(fs.readdirSync(store.refsDir), ["obs_001.txt"]);
+      if (process.platform !== "win32") assert.equal(statSync(path.join(store.refsDir, "obs_001.txt")).mode & 0o777, 0o600);
+    } finally {
+      fs.linkSync = linkSync;
+      syncBuiltinESMExports();
       rmSync(tempDir, { recursive: true, force: true });
     }
   });

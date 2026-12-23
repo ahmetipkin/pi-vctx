@@ -3,6 +3,7 @@ import {
   chmodSync,
   closeSync,
   constants as fsConstants,
+  copyFileSync,
   fstatSync,
   linkSync,
   lstatSync,
@@ -448,6 +449,7 @@ export class VirtualContextStore {
 
   writeRef(refId: string, content: string, options: WriteRefOptions = {}): StoredRefWriteResult {
     const targetPath = this.getRefPath(refId);
+    const alreadyExists = () => new Error(`Reference "${refId}" already exists on disk at "${targetPath}".`);
     ensureSafeDirectoryChain(this.storageRoot, [this.sanitizedSessionId, "refs"]);
 
     try {
@@ -456,7 +458,7 @@ export class VirtualContextStore {
         throw new Error(`Refusing to overwrite symlink or non-regular file "${targetPath}".`);
       }
       if (!options.allowOverwrite) {
-        throw new Error(`Reference "${refId}" already exists on disk at "${targetPath}".`);
+        throw alreadyExists();
       }
     } catch (err) {
       if (!isNodeError(err, "ENOENT")) {
@@ -481,10 +483,15 @@ export class VirtualContextStore {
         try {
           linkSync(tempPath, targetPath);
         } catch (err) {
-          if (isNodeError(err, "EEXIST")) {
-            throw new Error(`Reference "${refId}" already exists on disk at "${targetPath}".`);
+          if (isNodeError(err, "EEXIST")) throw alreadyExists();
+          // Some filesystems (exFAT, many network and container mounts) have no hard links.
+          // An exclusive create claims the name just as safely.
+          try {
+            copyFileSync(tempPath, targetPath, fsConstants.COPYFILE_EXCL);
+          } catch (copyErr) {
+            throw isNodeError(copyErr, "EEXIST") ? alreadyExists() : copyErr;
           }
-          throw err;
+          tryChmod(targetPath, FILE_MODE);
         }
         unlinkSync(tempPath);
       } else {
