@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, wr
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { OwnCacheMeter } from "../src/core/meter.ts";
+import { OwnCacheMeter, providerPromptTokens, ProviderUsageMeter } from "../src/core/meter.ts";
 
 describe("Own-cache LCP accounting meter", () => {
   it("reports near-100% prefix retention on normal turns and captures flush drops", () => {
@@ -104,6 +104,18 @@ describe("Own-cache LCP accounting meter", () => {
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
+  });
+
+  it("ignores corrupt provider usage instead of recording impossible hit rates", () => {
+    const meter = new ProviderUsageMeter();
+    const good = { input: 100, cacheRead: 300, cacheWrite: 0 };
+    meter.recordUsage(good);
+    for (const bad of [{ cacheRead: -50 }, { input: Number.NaN }, { cacheWrite: Number.POSITIVE_INFINITY }]) {
+      assert.equal(providerPromptTokens({ ...good, ...bad }), 0);
+      assert.equal(meter.recordUsage({ ...good, ...bad }), undefined);
+      meter.restoreUsage({ ...good, ...bad });
+    }
+    assert.equal(meter.getStats().turns, 1);
   });
 
   it("isolates own-cache accounting per run", () => {

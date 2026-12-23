@@ -171,8 +171,10 @@ interface ProviderUsage {
 }
 
 // Pi and OMP report uncached input, cache reads and cache writes separately.
+// Corrupt usage counts as none, because every caller already skips a response without usage.
 export function providerPromptTokens(usage: ProviderUsage): number {
-  return usage.input + usage.cacheRead + usage.cacheWrite;
+  const parts = [usage.input, usage.cacheRead, usage.cacheWrite];
+  return parts.every((n) => Number.isFinite(n) && n >= 0) ? parts.reduce((sum, n) => sum + n, 0) : 0;
 }
 
 export class ProviderUsageMeter extends CacheMeter {
