@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -515,12 +515,16 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
     const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-ext-rehydrate-"));
     try {
       const storageRoot = path.join(tempDir, ".pi", "vctx");
-      // Create an expired session older than 7 days.
+      // Create an expired session older than 7 days, plus an expired
+      // ref-less session dir (only ref-less dirs are prunable now).
       const expiredStore = new VirtualContextStore(storageRoot, "expired-session");
       expiredStore.writeRef("obs_001", "stale payload");
       const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000);
       utimesSync(expiredStore.refsDir, tenDaysAgo, tenDaysAgo);
       utimesSync(expiredStore.sessionDir, tenDaysAgo, tenDaysAgo);
+      const expiredEmptyDir = path.join(storageRoot, "expired-empty-session");
+      mkdirSync(expiredEmptyDir, { recursive: true });
+      utimesSync(expiredEmptyDir, tenDaysAgo, tenDaysAgo);
 
       // Pre-existing obs_001 on disk for active session (e.g. from another branch).
       const activeStore = new VirtualContextStore(storageRoot, "sess-main");
@@ -551,8 +555,10 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
       });
 
       harness.emit("session_start", {});
-      // Expired session was pruned on session_start.
-      assert.equal(expiredStore.readRef("obs_001").found, false);
+      // Ref-less expired dir pruned on session_start; ref-bearing expired
+      // session preserved so a resume can still restore its folded handles.
+      assert.equal(existsSync(expiredEmptyDir), false);
+      assert.equal(expiredStore.readRef("obs_001").found, true);
 
       // Foreign checkpoint was ignored, and next fold must NOT overwrite obs_001 on disk!
       const { messages, toolEvents } = buildFlushMessages(18, 120);

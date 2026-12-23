@@ -201,6 +201,7 @@ export interface PageInResult {
   faultRecorded: boolean;
   truncated?: boolean;
   nextStartLine?: number;
+  nextByteOffset?: number;
   checkpoint?: AnyCheckpoint;
 }
 
@@ -256,7 +257,7 @@ export interface ContextEngine {
   readonly store: VirtualContextStore;
   recordAndWrapToolResult(input: RecordToolResultInput): RecordToolResultOutput;
   projectMessages<T extends VctxMessageLike>(messages: readonly T[], runtime: RuntimeContextInfo): ProjectMessagesResult<T>;
-  pageInAndPin(refId: string, startLine?: number, endLine?: number): PageInResult;
+  pageInAndPin(refId: string, startLine?: number, endLine?: number, startByteOffset?: number): PageInResult;
   canEmergencyFold<T extends VctxMessageLike>(messages: readonly T[], runtime: RuntimeContextInfo): EmergencyFoldEstimate;
   forceBatchFold<T extends VctxMessageLike>(messages: readonly T[], runtime: RuntimeContextInfo): ForceBatchFoldResult<T>;
   unpinArtifact(artifactKey: string): boolean;

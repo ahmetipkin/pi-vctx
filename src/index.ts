@@ -46,6 +46,13 @@ const ReadRefParams = Type.Object({
       description: "Optional 1-indexed inclusive ending line number.",
     }),
   ),
+  startByteOffset: Type.Optional(
+    Type.Integer({
+      minimum: 0,
+      description:
+        "Optional byte offset into the startLine line, for resuming a long line truncated by the byte cap.",
+    }),
+  ),
 });
 
 function parseEnvNumber(name: string, fallback: number, min: number, max?: number): number {
@@ -531,7 +538,12 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const active = ensureEngine(ctx);
-      const paged = active.pageInAndPin(params.id, params.startLine, params.endLine);
+      const paged = active.pageInAndPin(
+        params.id,
+        params.startLine,
+        params.endLine,
+        params.startByteOffset,
+      );
 
       if (paged.checkpoint) {
         pi.appendEntry(CHECKPOINT_ENTRY_TYPE, paged.checkpoint);
@@ -549,6 +561,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
           artifactKey: paged.artifactKey,
           truncated: paged.truncated,
           nextStartLine: paged.nextStartLine,
+          nextByteOffset: paged.nextByteOffset,
         },
         isError: !paged.found,
       };

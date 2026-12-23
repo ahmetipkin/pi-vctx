@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import {
+  chmodSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -12,7 +14,11 @@ import {
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { sliceTextLines, VirtualContextStore } from "../src/core/store.ts";
+import {
+  appendLineSafeNoFollow,
+  sliceTextLines,
+  VirtualContextStore,
+} from "../src/core/store.ts";
 
 describe("VirtualContextStore security, immutability, and bounds", () => {
   it("enforces 0o700 directory modes, 0o600 file modes, and write-once immutability by default", () => {
@@ -123,11 +129,14 @@ describe("VirtualContextStore security, immutability, and bounds", () => {
     assert.match(next.text, new RegExp(`^line ${capped.nextStartLine}:`));
 
     // Single giant line with multi-byte emoji does not split surrogate pairs.
+    // The remainder must stay reachable: next page resumes on the SAME line
+    // at a byte offset, not past the line.
     const singleHuge = "🚀".repeat(100); // 400 UTF-8 bytes
     const cappedSingle = sliceTextLines(singleHuge, 1, 1, 25);
     assert.equal(cappedSingle.truncated, true);
     assert.equal(cappedSingle.endLine, 1);
-    assert.equal(cappedSingle.nextStartLine, undefined);
+    assert.equal(cappedSingle.nextStartLine, 1);
+    assert.equal(cappedSingle.nextByteOffset, 24);
     assert.ok(Buffer.byteLength(cappedSingle.text, "utf8") <= 25);
     assert.equal(cappedSingle.text, "🚀".repeat(6));
   });
@@ -159,6 +168,13 @@ describe("VirtualContextStore security, immutability, and bounds", () => {
         utimesSync(s.sessionDir, tenDaysAgo, tenDaysAgo);
       }
 
+      // An expired session dir with NO archived refs is prunable; one that
+      // still holds refs must be preserved (its Pi session may still resume
+      // and restore folded handles from them).
+      const emptyOldDir = path.join(storageRoot, "empty-old-session");
+      mkdirSync(emptyOldDir, { recursive: true });
+      utimesSync(emptyOldDir, tenDaysAgo, tenDaysAgo);
+
       const removed = VirtualContextStore.pruneExpiredSessions(
         storageRoot,
         7 * 86_400_000,
@@ -166,11 +182,92 @@ describe("VirtualContextStore security, immutability, and bounds", () => {
       );
       assert.equal(removed, 1);
 
-      // old-session removed; active-session, recent-session, and outsideDir intact.
-      assert.equal(oldStore.readRef("obs_001").found, false);
+      // empty-old-session removed; old-session (refs), active, recent intact.
+      assert.equal(existsSync(emptyOldDir), false);
+      assert.equal(oldStore.readRef("obs_001").found, true);
       assert.equal(activeStore.readRef("obs_001").found, true);
       assert.equal(recentStore.readRef("obs_001").found, true);
       assert.equal(readFileSync(path.join(outsideDir, "keep.txt"), "utf8"), "keep");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("repairs permissive modes on pre-existing directories and metrics files", () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-store-repair-"));
+    try {
+      const storageRoot = path.join(tempDir, "vctx");
+      // Simulate a v0.1.2-era store created under a permissive umask.
+      const sessionDir = path.join(storageRoot, "repair-session");
+      const refsDir = path.join(sessionDir, "refs");
+      mkdirSync(refsDir, { recursive: true });
+      chmodSync(storageRoot, 0o755);
+      chmodSync(sessionDir, 0o755);
+      chmodSync(refsDir, 0o755);
+      const metricsPath = path.join(sessionDir, "metrics.jsonl");
+      writeFileSync(metricsPath, "prior\n", "utf8");
+      chmodSync(metricsPath, 0o644);
+
+      const store = new VirtualContextStore(storageRoot, "repair-session");
+      store.writeRef("obs_001", "payload");
+      appendLineSafeNoFollow(metricsPath, "next\n", storageRoot);
+
+      if (process.platform !== "win32") {
+        assert.equal(statSync(storageRoot).mode & 0o777, 0o700);
+        assert.equal(statSync(sessionDir).mode & 0o777, 0o700);
+        assert.equal(statSync(refsDir).mode & 0o777, 0o700);
+        assert.equal(statSync(metricsPath).mode & 0o777, 0o600);
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers every byte of a long single-line payload across byte-offset pages", () => {
+    const payload = `HEAD-${"z".repeat(997)}-TAIL`;
+    const pages: string[] = [];
+    let startLine: number | undefined;
+    let offset: number | undefined;
+    for (let guard = 0; guard < 10; guard++) {
+      const page = sliceTextLines(payload, startLine, 1, 200, offset);
+      if (page.truncated) {
+        assert.equal(page.nextStartLine, 1, "mid-line resume must stay on line 1");
+      }
+      assert.ok(Buffer.byteLength(page.text, "utf8") <= 200);
+      pages.push(page.text);
+      if (!page.truncated) {
+        assert.equal(page.nextByteOffset, undefined);
+        break;
+      }
+      assert.ok((page.nextByteOffset ?? 0) > (offset ?? 0), "offset must advance");
+      startLine = page.nextStartLine;
+      offset = page.nextByteOffset;
+    }
+    assert.equal(pages.join(""), payload);
+    assert.ok(pages.length > 3, "expected several pages for a 1007-byte line at cap 200");
+  });
+
+  it("prune refuses to follow a symlinked .pi parent", () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-prune-pi-link-"));
+    try {
+      const outside = path.join(tempDir, "outside");
+      const victim = path.join(outside, "vctx", "victim-session");
+      mkdirSync(victim, { recursive: true });
+      writeFileSync(path.join(victim, "keep.txt"), "keep", "utf8");
+      const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000);
+      utimesSync(victim, tenDaysAgo, tenDaysAgo);
+
+      const workspace = path.join(tempDir, "ws");
+      mkdirSync(workspace, { recursive: true });
+      symlinkSync(outside, path.join(workspace, ".pi"));
+
+      const removed = VirtualContextStore.pruneExpiredSessions(
+        path.join(workspace, ".pi", "vctx"),
+        7 * 86_400_000,
+        "other-session",
+      );
+      assert.equal(removed, 0);
+      assert.equal(readFileSync(path.join(victim, "keep.txt"), "utf8"), "keep");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
