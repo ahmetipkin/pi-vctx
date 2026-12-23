@@ -498,6 +498,12 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     // Case C: Not enough eligible cold tokens for a meaningful batch -> fall back to Pi compaction
     // instead of thrashing 1 file per turn.
     if (!estimate.canFold) {
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `pi-vctx can free only ~${Math.round(estimate.reclaimableTokens).toLocaleString()} tokens, so built-in compaction is running instead.`,
+          "info",
+        );
+      }
       return undefined;
     }
 

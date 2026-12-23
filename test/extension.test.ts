@@ -496,7 +496,7 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
       const harnessC = createMockHarness({
         cwd: tempDir,
         sessionId: "compact-case-c",
-        hasUI: false,
+        hasUI: true,
         contextWindow: 40_000,
       });
       const tiny = buildFlushMessages(3, 10);
@@ -506,6 +506,8 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
         harnessC.emit("session_before_compact", { reason: "threshold", willRetry: false }),
         undefined,
       );
+      // Otherwise a slow LLM compaction looks like pi-vctx is broken (#8).
+      assert.match(harnessC.notifications.at(-1)!.message, /can free only ~\d[\d,]* tokens.*built-in compaction/);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
