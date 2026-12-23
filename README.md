@@ -71,6 +71,7 @@ bench/
 | `VCTX_ESTIMATED_REMAINING_TURNS` | `12` | Remaining turn horizon `R_est` (API mode) |
 | `VCTX_HARD_CEILING` | `0.80` | Hard safety ceiling ratio of effective window (API mode; imminent overflow bypass at `0.95`) |
 | `VCTX_LOCAL_HIGH_WATER` | `0.65` | High-water ratio of effective window (local fixed-KV mode; imminent overflow bypass at `0.95`) |
+| `VCTX_ENGINE` | `1` | Set to `2` for the experimental engine, which archives whole old turns into append-only capsules instead of folding tool results. It has no pins. |
 | `VCTX_MODE` | `auto` | Gate mode: `auto`, `api`, or `local` |
 | `VCTX_READ_REF_MAX_BYTES` | `32768` | Maximum UTF-8 bytes returned per `read_ref` call before paginating (`0` disables cap) |
 | `VCTX_RETENTION_DAYS` | `7` | Auto-prune expired session directories under `.pi/vctx/` on `session_start` (`0` disables pruning) |

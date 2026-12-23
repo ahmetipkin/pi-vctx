@@ -7,10 +7,13 @@ import {
   detectGateMode,
   estimateMessagesTokens,
   estimateTextTokens,
+  GenerationalEngine,
   providerPromptTokens,
   ProviderUsageMeter,
   VirtualContextEngine,
   VirtualContextStore,
+  type CallDescriber,
+  type ContextEngine,
   type EngineConfigInput,
   type GateDecisionReason,
   type GateMode,
@@ -155,6 +158,7 @@ interface OmpRuntime {
   thresholdTokens?: number;
   thresholdCompaction: boolean;
   presentation: typeof OmpPresentation;
+  describeCall?: CallDescriber;
 }
 
 function resolveEffectiveContextWindow(pi: ExtensionAPI, ctx: ExtensionContext, omp?: OmpRuntime): number {
@@ -270,7 +274,7 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
 }
 
 export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
-  let engine: VirtualContextEngine | undefined;
+  let engine: ContextEngine | undefined;
   let meter: ProviderUsageMeter | undefined;
   let pendingFlushForMeter = false;
   let observedCharsPerToken = 4;
@@ -285,11 +289,16 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     return manager.buildSessionContext().messages;
   };
 
-  const ensureEngine = (ctx: ExtensionContext): VirtualContextEngine => {
+  const createEngine = (config: EngineConfigInput): ContextEngine =>
+    process.env.VCTX_ENGINE?.trim() === "2"
+      ? new GenerationalEngine(config, omp?.describeCall)
+      : new VirtualContextEngine(config);
+
+  const ensureEngine = (ctx: ExtensionContext): ContextEngine => {
     const sessionId = ctx.sessionManager.getSessionId() || "default";
     if (!engine || engine.config.sessionId !== sessionId) {
       const config = buildConfig(sessionId, ctx.cwd, omp?.storageRoot);
-      engine = new VirtualContextEngine(config);
+      engine = createEngine(config);
       meter = new ProviderUsageMeter({
         metricsPath: engine.store.metricsPath,
         safeRoot: engine.store.storageRoot,
@@ -334,7 +343,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
         }
       }
     }
-    engine = new VirtualContextEngine(config);
+    engine = createEngine(config);
     meter = new ProviderUsageMeter({
       metricsPath: engine.store.metricsPath,
       safeRoot: engine.store.storageRoot,

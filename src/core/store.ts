@@ -20,6 +20,7 @@ import { UNKNOWN_SENTINEL } from "./hsa.ts";
 import type { ManifestEntry } from "./types.ts";
 
 const VALID_REF_ID = /^obs_\d+$/;
+const VALID_ATTACHMENT = /^obs_\d+(?:-\d+)?\.[a-z0-9]+$/;
 const REF_FILENAME_PATTERN = /^obs_(\d+)\.txt$/;
 const FILE_ORIENTED_TOOLS = new Set(["read", "read_file", "view", "get_file", "edit", "write"]);
 const SHELL_ORIENTED_TOOLS = new Set(["bash", "powershell", "exec", "shell"]);
@@ -483,6 +484,19 @@ export class VirtualContextStore {
       lines: countLines(content),
       bytes: Buffer.byteLength(content, "utf8"),
     };
+  }
+
+  /** Stores a binary next to its ref, such as a screenshot from an archived turn. */
+  writeAttachment(name: string, data: Buffer): void {
+    if (!VALID_ATTACHMENT.test(name)) throw new Error(`Invalid attachment name "${name}".`);
+    ensureSafeDirectoryChain(this.storageRoot, [this.sanitizedSessionId, "refs"]);
+    const flags = fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG;
+    const fd = openSync(path.join(this.refsDir, name), flags, FILE_MODE);
+    try {
+      writeFileSync(fd, data);
+    } finally {
+      closeSync(fd);
+    }
   }
 
   readRef(
