@@ -7,7 +7,8 @@ import {
   detectGateMode,
   estimateMessagesTokens,
   estimateTextTokens,
-  OwnCacheMeter,
+  providerPromptTokens,
+  ProviderUsageMeter,
   VirtualContextEngine,
   VirtualContextStore,
   type EngineConfigInput,
@@ -270,7 +271,7 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
 
 export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
   let engine: VirtualContextEngine | undefined;
-  let meter: OwnCacheMeter | undefined;
+  let meter: ProviderUsageMeter | undefined;
   let pendingFlushForMeter = false;
   let observedCharsPerToken = 4;
   let lastProjectedEquivChars = 0;
@@ -289,7 +290,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     if (!engine || engine.config.sessionId !== sessionId) {
       const config = buildConfig(sessionId, ctx.cwd, omp?.storageRoot);
       engine = new VirtualContextEngine(config);
-      meter = new OwnCacheMeter({
+      meter = new ProviderUsageMeter({
         metricsPath: engine.store.metricsPath,
         safeRoot: engine.store.storageRoot,
       });
@@ -334,7 +335,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
       }
     }
     engine = new VirtualContextEngine(config);
-    meter = new OwnCacheMeter({
+    meter = new ProviderUsageMeter({
       metricsPath: engine.store.metricsPath,
       safeRoot: engine.store.storageRoot,
     });
@@ -346,6 +347,9 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     for (const entry of ctx.sessionManager.getBranch()) {
       if (entry.type === "custom" && entry.customType === CHECKPOINT_ENTRY_TYPE) {
         checkpoints.push(entry.data);
+      } else if (entry.type === "message" && entry.message.role === "assistant" && entry.message.usage) {
+        // Rebuild branch totals without appending duplicate rows on resume.
+        meter.restoreUsage(entry.message.usage);
       }
     }
     engine.restoreFromCheckpoints(checkpoints);
@@ -420,17 +424,16 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
   if (omp) pi.on("context", project);
   else pi.on("context_with_system", project);
 
-  pi.on("before_provider_request", (event, ctx) => {
+  pi.on("message_end", (event, ctx) => {
+    const msg = event.message;
+    if (msg.role !== "assistant" || !msg.usage) return;
+    const actualInputTokens = providerPromptTokens(msg.usage);
+    // An aborted attempt with no usage must not consume the pending flush.
+    if (!(actualInputTokens > 0)) return;
     const active = ensureEngine(ctx);
-    if (!meter) {
-      meter = new OwnCacheMeter({
-        metricsPath: active.store.metricsPath,
-        safeRoot: active.store.storageRoot,
-      });
-    }
     const stats = active.getStats();
     try {
-      meter.recordRequest(event.payload, {
+      meter!.recordUsage(msg.usage, {
         didFlush: pendingFlushForMeter,
         flushCount: stats.flushCount,
         faultCount: stats.faultCount,
@@ -438,20 +441,12 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
         foldedCount: stats.foldedCount,
       });
     } catch {
-      // Never abort an outbound provider request if metrics persistence fails.
+      // Metrics persistence must not interrupt a response or calibration.
     }
     pendingFlushForMeter = false;
     updateStatusBar(ctx);
-  });
 
-  pi.on("message_end", (event) => {
-    const msg = event.message;
-    if (msg.role !== "assistant" || !msg.usage || lastProjectedEquivChars < 4_000) {
-      return;
-    }
-    const actualInputTokens =
-      msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite;
-    if (actualInputTokens >= 1_000) {
+    if (lastProjectedEquivChars >= 4_000 && actualInputTokens >= 1_000) {
       const sampleRatio = Math.max(
         2.0,
         Math.min(5.5, lastProjectedEquivChars / actualInputTokens),
@@ -590,7 +585,9 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
             `  pricing: c=${effectiveC.toFixed(3)} (${pricing.source}), w=${effectiveW.toFixed(2)}`,
             `  refs: ${stats.refsCount} | folded: ${stats.foldedCount} | pinned: ${stats.pinnedCount}`,
             `  flushes: ${stats.flushCount} | faults: ${stats.faultCount} | saved: ~${stats.tokensSavedTotal.toLocaleString()} tokens`,
-            `  own-cache: turns=${m?.turns ?? 0} warmHit=${formatPercent(m?.warmCumulativeHitRate ?? 0)} overallHit=${formatPercent(m?.cumulativeHitRate ?? 0)}`,
+            m?.turns
+              ? `  provider cache: turns=${m.turns} warmHit=${m.warmTurns ? formatPercent(m.warmCumulativeHitRate) : "--"} overallHit=${formatPercent(m.cumulativeHitRate)}`
+              : "  provider cache: no usage reported",
           ];
           ctx.ui.notify(lines.join("\n"), "info");
           return;

@@ -18,7 +18,7 @@ Cache-safe Virtual Context Engine for `@earendil-works/pi-coding-agent` with a s
 
 - **Turn-1 tool-boundary hygiene (HSA):** Converts silent empty outputs (`""`, `[]`, `{}`) from non-error search/lookup tools into explicit `EMPTY_RESULT` envelopes so short runs benefit immediately.
 
-- **Own-cache LCP metering:** Tracks `H_t = min(P_t, LCP_t)` against each session's own prior outbound payloads and logs per-turn JSONL telemetry to `.pi/vctx/<sessionId>/metrics.jsonl`.
+- **Live cache telemetry:** Each assistant response with positive prompt usage adds a `source: "provider"` row to `.pi/vctx/<sessionId>/metrics.jsonl`. Prompt tokens are uncached input plus cache reads and writes. The hit rate is cache reads divided by prompt tokens. Older rows without a source estimate prefix overlap instead; do not mix the two. Offline replay still uses own-cache LCP.
 
 ---
 
@@ -91,7 +91,7 @@ In `auto` mode, local providers (`llama.cpp`, `ollama`, `vllm`, `sglang`, `lmstu
 
 ### Command `/vctx`
 
-- `/vctx` or `/vctx status`: show gate mode, effective window, `minBatch`, active pricing (`c`, `w`), own-cache hit rate, flush/fault counts, folded refs, and pinned artifacts.
+- `/vctx` or `/vctx status`: show gate mode, effective window, `minBatch`, active pricing (`c`, `w`), provider cache hit rate, flush/fault counts, folded refs, and pinned artifacts.
 - `/vctx manifest`: show the L2 event ledger.
 - `/vctx flush`: run an immediate zero-LLM batch fold (respecting error, hot-window, and pin exemptions).
 - `/vctx pins`: list currently pinned artifact keys.
@@ -156,7 +156,7 @@ mkdir -p ~/.omp/agent/extensions
 ln -s "$PWD" ~/.omp/agent/extensions/pi-vctx
 ```
 
-The OMP status line leads with estimated tokens saved. On wider terminals it also shows folded outputs, pins, and warm prefix reuse when available. Reuse estimates come from matching request prefixes, not provider billing. Local mode omits reuse and pricing. Run `/vctx status` for the full breakdown.
+The OMP status line leads with estimated tokens saved. On wider terminals it also shows folded outputs, pins, and warm cache reuse when available. Reuse is token-weighted across the active branch, excluding the first response with reported prompt usage. Resuming restores totals without rewriting earlier metrics. Local mode omits reuse and pricing. Run `/vctx status` for the full breakdown.
 
 Check `/vctx status` for the effective OMP threshold. Refs and metrics live under the active agent directory (normally `~/.omp/agent/vctx/`), not in each checkout. OMP keeps manual compaction, overflow retries and native fallback when folding cannot free enough space. Unless explicitly configured, speculative and idle compaction, superseded-read pruning and uneventful-result removal are off, and cache warming uses keepalive. These defaults apply in memory, not to your config file.
 
