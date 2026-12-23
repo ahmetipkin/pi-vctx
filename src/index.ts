@@ -2,6 +2,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
+  CheckpointLog,
   computeAdaptiveMinBatchTokens,
   DEFAULT_ENGINE_SETTINGS,
   detectGateMode,
@@ -11,6 +12,7 @@ import {
   ProviderUsageMeter,
   VirtualContextEngine,
   VirtualContextStore,
+  type EngineCheckpoint,
   type EngineConfigInput,
   type GateDecisionReason,
   type GateMode,
@@ -271,6 +273,7 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
 
 export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
   let engine: VirtualContextEngine | undefined;
+  let checkpointLog = new CheckpointLog();
   let meter: ProviderUsageMeter | undefined;
   let pendingFlushForMeter = false;
   let observedCharsPerToken = 4;
@@ -290,6 +293,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     if (!engine || engine.config.sessionId !== sessionId) {
       const config = buildConfig(sessionId, ctx.cwd, omp?.storageRoot);
       engine = new VirtualContextEngine(config);
+      checkpointLog = new CheckpointLog();
       meter = new ProviderUsageMeter({
         metricsPath: engine.store.metricsPath,
         safeRoot: engine.store.storageRoot,
@@ -299,6 +303,10 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
       lastProjectedEquivChars = 0;
     }
     return engine;
+  };
+
+  const saveCheckpoint = (checkpoint: EngineCheckpoint): void => {
+    checkpointLog.save(checkpoint, (entry) => pi.appendEntry(CHECKPOINT_ENTRY_TYPE, entry));
   };
 
   const updateStatusBar = (ctx: ExtensionContext): void => {
@@ -352,7 +360,15 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
         meter.restoreUsage(entry.message.usage);
       }
     }
-    engine.restoreFromCheckpoints(checkpoints);
+    checkpointLog = new CheckpointLog();
+    const { checkpoint, damaged } = checkpointLog.restore(checkpoints, sessionId);
+    engine.restoreFromCheckpoints(checkpoint ? [checkpoint] : []);
+    if (damaged && ctx.hasUI) {
+      ctx.ui.notify(
+        "pi-vctx: a saved checkpoint is missing or unreadable. Restored the rest; the next checkpoint saves the full state.",
+        "warning",
+      );
+    }
     updateStatusBar(ctx);
   };
 
@@ -376,7 +392,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     });
 
     if (result.detectedFault) {
-      pi.appendEntry(CHECKPOINT_ENTRY_TYPE, active.exportCheckpoint());
+      saveCheckpoint(active.exportCheckpoint());
       updateStatusBar(ctx);
     }
 
@@ -398,7 +414,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
 
     if (projected.didFlush && projected.checkpoint) {
       pendingFlushForMeter = true;
-      pi.appendEntry(CHECKPOINT_ENTRY_TYPE, projected.checkpoint);
+      saveCheckpoint(projected.checkpoint);
       updateStatusBar(ctx);
       if (ctx.hasUI) {
         ctx.ui.notify(
@@ -492,7 +508,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     }
 
     pendingFlushForMeter = true;
-    pi.appendEntry(CHECKPOINT_ENTRY_TYPE, folded.checkpoint);
+    saveCheckpoint(folded.checkpoint);
     updateStatusBar(ctx);
 
     if (ctx.hasUI) {
@@ -525,7 +541,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
       const paged = active.pageInAndPin(params.id, params.startLine, params.endLine);
 
       if (paged.checkpoint) {
-        pi.appendEntry(CHECKPOINT_ENTRY_TYPE, paged.checkpoint);
+        saveCheckpoint(paged.checkpoint);
         updateStatusBar(ctx);
       }
 
@@ -607,7 +623,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
             return;
           }
           pendingFlushForMeter = true;
-          pi.appendEntry(CHECKPOINT_ENTRY_TYPE, folded.checkpoint);
+          saveCheckpoint(folded.checkpoint);
           updateStatusBar(ctx);
           ctx.ui.notify(
             omp
@@ -632,7 +648,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
           }
           const removed = active.unpinArtifact(arg);
           if (removed) {
-            pi.appendEntry(CHECKPOINT_ENTRY_TYPE, active.exportCheckpoint());
+            saveCheckpoint(active.exportCheckpoint());
             updateStatusBar(ctx);
             ctx.ui.notify(`Unpinned ${arg}.`, "info");
           } else {
