@@ -74,7 +74,7 @@ bench/
 | `VCTX_ENGINE` | `1` | Set to `2` for the experimental engine, which archives whole old turns into append-only capsules instead of folding tool results. It has no pins. |
 | `VCTX_MODE` | `auto` | Gate mode: `auto`, `api`, or `local` |
 | `VCTX_READ_REF_MAX_BYTES` | `32768` | Maximum UTF-8 bytes returned per `read_ref` call before paginating (`0` disables cap) |
-| `VCTX_RETENTION_DAYS` | `7` | Auto-prune expired session directories under `.pi/vctx/` on `session_start` (`0` disables pruning) |
+| `VCTX_RETENTION_DAYS` | `7` | On `session_start`, remove session directories under `.pi/vctx/` older than this that hold no archived output (`0` disables). Archived output is always kept so old sessions can resume; delete a session's directory yourself to free the space. |
 | `VCTX_HSA_EMPTY_WRAP` | `true` | Wrap silent empty non-error search results in explicit `EMPTY_RESULT` envelopes (`0`/`false` disables) |
 | `VCTX_INTERCEPT_COMPACT` | `true` | Intercept auto-compaction via `session_before_compact` (`0`/`false` disables) |
 
@@ -88,7 +88,7 @@ In `auto` mode, local providers (`llama.cpp`, `ollama`, `vllm`, `sglang`, `lmstu
 
 ### Tool `read_ref`
 
-`read_ref({ id: "obs_001", startLine?, endLine? })` retrieves paged-out L3 output from disk and pins its artifact key. Pass `id: "manifest"` to read the L2 event ledger.
+`read_ref({ id: "obs_001", startLine?, endLine?, startByteOffset? })` retrieves paged-out L3 output from disk and pins its artifact key. A line longer than one page continues with the `startByteOffset` shown at the end of the page. Pass `id: "manifest"` to read the L2 event ledger.
 
 ### Command `/vctx`
 
@@ -131,9 +131,21 @@ Stayed completely passive for 128 turns (`0` flushes), then fired **1 atomic bat
 
 ---
 
+## Installing in Pi
+
+```bash
+pi install npm:pi-vctx
+```
+
+To upgrade, use `pi update npm:pi-vctx`. Running `pi install` again stays on the minor version you first installed.
+
+When too little can be archived, `pi-vctx` lets Pi's built-in compaction run and says so.
+
+---
+
 ## Linking in Pi
 
-Link into Pi's global extensions directory so it auto-loads and supports `/reload` (ensure `.pi/` is in your project or global `.gitignore` so session refs under `.pi/vctx/` stay untracked):
+To work from a checkout instead, link into Pi's global extensions directory so it auto-loads and supports `/reload` (ensure `.pi/` is in your project or global `.gitignore` so session refs under `.pi/vctx/` stay untracked):
 
 ```bash
 mkdir -p ~/.pi/agent/extensions
