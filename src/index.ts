@@ -7,7 +7,8 @@ import {
   detectGateMode,
   estimateMessagesTokens,
   estimateTextTokens,
-  OwnCacheMeter,
+  providerPromptTokens,
+  ProviderUsageMeter,
   VirtualContextEngine,
   VirtualContextStore,
   type EngineConfigInput,
@@ -16,6 +17,7 @@ import {
   type RuntimeContextInfo,
   type VctxMessageLike,
 } from "./core/index.ts";
+import type * as OmpPresentation from "./omp-ui.ts";
 
 const CHECKPOINT_ENTRY_TYPE = "vctx-checkpoint";
 const STATUS_KEY = "vctx";
@@ -71,10 +73,10 @@ function parseEnvBoolean(name: string, fallback: boolean): boolean {
   return fallback;
 }
 
-function buildConfig(sessionId: string, cwd: string): EngineConfigInput {
+function buildConfig(sessionId: string, cwd: string, storageRoot?: string): EngineConfigInput {
   return {
     sessionId,
-    storageRoot: path.join(cwd, ".pi", "vctx"),
+    storageRoot: storageRoot ?? path.join(cwd, ".pi", "vctx"),
     hotWindowTurns: Math.floor(
       parseEnvNumber("VCTX_HOT_WINDOW", DEFAULT_ENGINE_SETTINGS.hotWindowTurns, 0),
     ),
@@ -148,21 +150,33 @@ function deriveModelCachePricing(ctx: ExtensionContext): {
   return { cacheWriteMultiplier, source: "default" };
 }
 
-function resolveEffectiveContextWindow(pi: ExtensionAPI, ctx: ExtensionContext): number {
+interface OmpRuntime {
+  storageRoot: string;
+  thresholdTokens?: number;
+  thresholdCompaction: boolean;
+  presentation: typeof OmpPresentation;
+}
+
+function resolveEffectiveContextWindow(pi: ExtensionAPI, ctx: ExtensionContext, omp?: OmpRuntime): number {
   const model = ctx.model;
   const rawWindow = model?.contextWindow ?? DEFAULT_CONTEXT_WINDOW;
 
   let reserveTokens = DEFAULT_COMPACTION_RESERVE_TOKENS;
-  try {
-    const compaction = pi.getSettings().compaction;
-    const modelKey = model ? `${model.provider}/${model.id}` : undefined;
-    const overrideReserve = modelKey ? compaction?.modelOverrides?.[modelKey]?.reserveTokens : undefined;
-    const configuredReserve = overrideReserve ?? compaction?.reserveTokens;
-    if (typeof configuredReserve === "number" && Number.isFinite(configuredReserve) && configuredReserve >= 0) {
-      reserveTokens = configuredReserve;
+  if (omp) {
+    // OMP's resolved threshold includes provider caps, model overrides and the reserve.
+    if (omp.thresholdTokens !== undefined) reserveTokens = Math.max(0, rawWindow - omp.thresholdTokens);
+  } else {
+    try {
+      const compaction = pi.getSettings().compaction;
+      const modelKey = model ? `${model.provider}/${model.id}` : undefined;
+      const overrideReserve = modelKey ? compaction?.modelOverrides?.[modelKey]?.reserveTokens : undefined;
+      const configuredReserve = overrideReserve ?? compaction?.reserveTokens;
+      if (typeof configuredReserve === "number" && Number.isFinite(configuredReserve) && configuredReserve >= 0) {
+        reserveTokens = configuredReserve;
+      }
+    } catch {
+      // Fallback to default reserveTokens if settings are unavailable before runner bind.
     }
-  } catch {
-    // Fallback to default reserveTokens if settings are unavailable before runner bind.
   }
 
   const usableWindow = Math.max(8_192, rawWindow - reserveTokens);
@@ -176,14 +190,23 @@ function resolveEffectiveContextWindow(pi: ExtensionAPI, ctx: ExtensionContext):
   return usableWindow;
 }
 
+function systemPromptTokens(prompt: string | string[], charsPerToken: number): number {
+  // OMP supplies prompt sections; Pi supplies a single string.
+  if (typeof prompt === "string") return estimateTextTokens(prompt, charsPerToken);
+  let tokens = 0;
+  for (const part of prompt) tokens += estimateTextTokens(part, charsPerToken);
+  return tokens;
+}
+
 function buildRuntimeInfo(
   pi: ExtensionAPI,
   ctx: ExtensionContext,
   charsPerToken = 4,
+  omp?: OmpRuntime,
 ): RuntimeContextInfo {
   const model = ctx.model;
   const pricing = deriveModelCachePricing(ctx);
-  const effectiveContextWindow = resolveEffectiveContextWindow(pi, ctx);
+  const effectiveContextWindow = resolveEffectiveContextWindow(pi, ctx, omp);
   const hasExplicitMinBatch =
     process.env.VCTX_MIN_BATCH_TOKENS !== undefined &&
     process.env.VCTX_MIN_BATCH_TOKENS.trim().length > 0;
@@ -196,7 +219,7 @@ function buildRuntimeInfo(
     provider: model?.provider,
     baseUrl: model?.baseUrl,
     modelId: model?.id,
-    systemPromptTokens: estimateTextTokens(ctx.getSystemPrompt(), charsPerToken),
+    systemPromptTokens: systemPromptTokens(ctx.getSystemPrompt(), charsPerToken),
     cachePriceRatio: pricing.cachePriceRatio,
     cacheWriteMultiplier: pricing.cacheWriteMultiplier,
     minBatchTokens: hasExplicitMinBatch
@@ -209,10 +232,10 @@ function buildRuntimeInfo(
 
 function computeProjectedEquivChars(
   messages: readonly VctxMessageLike[],
-  systemPrompt: string,
+  systemPrompt: string | string[],
 ): number {
   const nonSystem = messages.filter((msg) => msg.role !== "system");
-  const baseTokens = estimateMessagesTokens(nonSystem, 4) + estimateTextTokens(systemPrompt, 4);
+  const baseTokens = estimateMessagesTokens(nonSystem, 4) + systemPromptTokens(systemPrompt, 4);
   return baseTokens * 4;
 }
 
@@ -243,18 +266,31 @@ export function formatAutoFlushNotification(
 }
 
 export default function piVctxExtension(pi: ExtensionAPI): void {
+  registerVctx(pi);
+}
+
+export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
   let engine: VirtualContextEngine | undefined;
-  let meter: OwnCacheMeter | undefined;
+  let meter: ProviderUsageMeter | undefined;
   let pendingFlushForMeter = false;
   let observedCharsPerToken = 4;
   let lastProjectedEquivChars = 0;
 
+  const runtimeFor = (ctx: ExtensionContext) => buildRuntimeInfo(pi, ctx, observedCharsPerToken, omp);
+  const sessionMessages = (ctx: ExtensionContext): readonly VctxMessageLike[] => {
+    if (!omp) return ctx.sessionManager.buildSessionProjection().messages;
+    const manager = ctx.sessionManager as unknown as {
+      buildSessionContext(): { messages: VctxMessageLike[] };
+    };
+    return manager.buildSessionContext().messages;
+  };
+
   const ensureEngine = (ctx: ExtensionContext): VirtualContextEngine => {
     const sessionId = ctx.sessionManager.getSessionId() || "default";
     if (!engine || engine.config.sessionId !== sessionId) {
-      const config = buildConfig(sessionId, ctx.cwd);
+      const config = buildConfig(sessionId, ctx.cwd, omp?.storageRoot);
       engine = new VirtualContextEngine(config);
-      meter = new OwnCacheMeter({
+      meter = new ProviderUsageMeter({
         metricsPath: engine.store.metricsPath,
         safeRoot: engine.store.storageRoot,
       });
@@ -269,7 +305,11 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
     if (!ctx.hasUI || !engine || !meter) return;
     const stats = engine.getStats();
     const m = meter.getStats();
-    const mode = detectGateMode(buildRuntimeInfo(pi, ctx, observedCharsPerToken), engine.config.mode);
+    const mode = detectGateMode(runtimeFor(ctx), engine.config.mode);
+    if (omp) {
+      ctx.ui.setStatus(STATUS_KEY, omp.presentation.statusLine(stats, m, mode));
+      return;
+    }
     const cacheText = m.warmTurns > 0 ? formatPercent(m.warmCumulativeHitRate) : "--";
     ctx.ui.setStatus(
       STATUS_KEY,
@@ -279,7 +319,7 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
 
   const rehydrateFromSession = (ctx: ExtensionContext, pruneOldSessions = false): void => {
     const sessionId = ctx.sessionManager.getSessionId() || "default";
-    const config = buildConfig(sessionId, ctx.cwd);
+    const config = buildConfig(sessionId, ctx.cwd, omp?.storageRoot);
     if (pruneOldSessions) {
       const retentionDays = parseEnvNumber("VCTX_RETENTION_DAYS", DEFAULT_RETENTION_DAYS, 0);
       if (retentionDays > 0) {
@@ -295,7 +335,7 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
       }
     }
     engine = new VirtualContextEngine(config);
-    meter = new OwnCacheMeter({
+    meter = new ProviderUsageMeter({
       metricsPath: engine.store.metricsPath,
       safeRoot: engine.store.storageRoot,
     });
@@ -307,6 +347,9 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
     for (const entry of ctx.sessionManager.getBranch()) {
       if (entry.type === "custom" && entry.customType === CHECKPOINT_ENTRY_TYPE) {
         checkpoints.push(entry.data);
+      } else if (entry.type === "message" && entry.message.role === "assistant" && entry.message.usage) {
+        // Rebuild branch totals without appending duplicate rows on resume.
+        meter.restoreUsage(entry.message.usage);
       }
     }
     engine.restoreFromCheckpoints(checkpoints);
@@ -342,14 +385,9 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
     }
   });
 
-  // Use context_with_system so Pi preserves mid-conversation system messages verbatim
-  // even on turns after folding modifies historical toolResult objects.
-  pi.on("context_with_system", (event, ctx) => {
+  const project = <T extends VctxMessageLike>(event: { messages: T[] }, ctx: ExtensionContext) => {
     const active = ensureEngine(ctx);
-    const projected = active.projectMessages(
-      event.messages,
-      buildRuntimeInfo(pi, ctx, observedCharsPerToken),
-    );
+    const projected = active.projectMessages(event.messages, runtimeFor(ctx));
 
     // Calibrate charsPerToken from the exact message+system estimator used by the gate,
     // never from JSON-serialized provider wire payloads.
@@ -364,11 +402,13 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
       updateStatusBar(ctx);
       if (ctx.hasUI) {
         ctx.ui.notify(
-          formatAutoFlushNotification(
-            projected.foldedInBatch,
-            projected.reclaimedTokens,
-            projected.gateDecision.reason,
-          ),
+          omp
+            ? omp.presentation.foldNotice(projected.foldedInBatch, projected.reclaimedTokens)
+            : formatAutoFlushNotification(
+                projected.foldedInBatch,
+                projected.reclaimedTokens,
+                projected.gateDecision.reason,
+              ),
           "info",
         );
       }
@@ -378,19 +418,22 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
       return undefined;
     }
     return { messages: projected.messages };
-  });
+  };
 
-  pi.on("before_provider_request", (event, ctx) => {
+  // Pi's plain context hook omits mid-conversation system messages. OMP only emits context.
+  if (omp) pi.on("context", project);
+  else pi.on("context_with_system", project);
+
+  pi.on("message_end", (event, ctx) => {
+    const msg = event.message;
+    if (msg.role !== "assistant" || !msg.usage) return;
+    const actualInputTokens = providerPromptTokens(msg.usage);
+    // An aborted attempt with no usage must not consume the pending flush.
+    if (!(actualInputTokens > 0)) return;
     const active = ensureEngine(ctx);
-    if (!meter) {
-      meter = new OwnCacheMeter({
-        metricsPath: active.store.metricsPath,
-        safeRoot: active.store.storageRoot,
-      });
-    }
     const stats = active.getStats();
     try {
-      meter.recordRequest(event.payload, {
+      meter!.recordUsage(msg.usage, {
         didFlush: pendingFlushForMeter,
         flushCount: stats.flushCount,
         faultCount: stats.faultCount,
@@ -398,20 +441,12 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
         foldedCount: stats.foldedCount,
       });
     } catch {
-      // Never abort an outbound provider request if metrics persistence fails.
+      // Metrics persistence must not interrupt a response or calibration.
     }
     pendingFlushForMeter = false;
     updateStatusBar(ctx);
-  });
 
-  pi.on("message_end", (event) => {
-    const msg = event.message;
-    if (msg.role !== "assistant" || !msg.usage || lastProjectedEquivChars < 4_000) {
-      return;
-    }
-    const actualInputTokens =
-      msg.usage.input + msg.usage.cacheRead + msg.usage.cacheWrite;
-    if (actualInputTokens >= 1_000) {
+    if (lastProjectedEquivChars >= 4_000 && actualInputTokens >= 1_000) {
       const sampleRatio = Math.max(
         2.0,
         Math.min(5.5, lastProjectedEquivChars / actualInputTokens),
@@ -425,14 +460,14 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
     if (!parseEnvBoolean("VCTX_INTERCEPT_COMPACT", true)) {
       return undefined;
     }
-    // Respect explicit manual /compact and overflow retries that require Pi's retry path.
-    if (event.reason === "manual" || event.willRetry) {
+    // Manual compaction and recovery retries must remain native on both hosts.
+    if (omp ? !omp.thresholdCompaction : event.reason === "manual" || event.willRetry) {
       return undefined;
     }
 
     const active = ensureEngine(ctx);
-    const runtimeInfo = buildRuntimeInfo(pi, ctx, observedCharsPerToken);
-    const messages = ctx.sessionManager.buildSessionProjection().messages;
+    const runtimeInfo = runtimeFor(ctx);
+    const messages = sessionMessages(ctx);
     const estimate = active.canEmergencyFold(messages, runtimeInfo);
 
     // Case A: Existing foldedMap already keeps projected context safely below the ceiling.
@@ -462,7 +497,9 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
 
     if (ctx.hasUI) {
       ctx.ui.notify(
-        `pi-vctx folded ${folded.foldedCount} cold tool result(s) (~${folded.reclaimedTokens.toLocaleString()} tokens), skipping LLM compaction.`,
+        omp
+          ? omp.presentation.foldNotice(folded.foldedCount, folded.reclaimedTokens)
+          : `pi-vctx folded ${folded.foldedCount} cold tool result(s) (~${folded.reclaimedTokens.toLocaleString()} tokens), skipping LLM compaction.`,
         "info",
       );
     }
@@ -472,6 +509,7 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
 
   pi.registerTool({
     name: "read_ref",
+    ...(omp && { loadMode: "essential" }),
     label: "Read Ref",
     description:
       'Retrieve paged-out raw tool output by reference ID (e.g. "obs_001") or pass "manifest" to inspect the L2 session ledger. Reading a ref pins its artifact so future flushes keep fresh copies resident.',
@@ -527,19 +565,29 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
         case "status": {
           const stats = active.getStats();
           const m = meter?.getStats();
-          const runtime = buildRuntimeInfo(pi, ctx, observedCharsPerToken);
+          const runtime = runtimeFor(ctx);
           const pricing = deriveModelCachePricing(ctx);
           const mode = detectGateMode(runtime, active.config.mode);
           const effectiveC = runtime.cachePriceRatio ?? active.config.cachePriceRatio;
           const effectiveW = runtime.cacheWriteMultiplier ?? 1.0;
           const effectiveMinBatch = runtime.minBatchTokens ?? active.config.minBatchTokens;
+          if (omp) {
+            const message = omp.presentation.statusDetails(ctx, {
+              stats, meter: m, mode, window: runtime.contextWindow, minBatch: effectiveMinBatch,
+              readRatio: effectiveC, writeRatio: effectiveW, priceSource: pricing.source,
+            });
+            ctx.ui.notify(message, "info");
+            return;
+          }
           const lines = [
             `pi-vctx status (session ${stats.sessionId})`,
             `  mode: ${mode} (configured: ${stats.mode}) | window: ${runtime.contextWindow.toLocaleString()} | minBatch: ${effectiveMinBatch.toLocaleString()}`,
             `  pricing: c=${effectiveC.toFixed(3)} (${pricing.source}), w=${effectiveW.toFixed(2)}`,
             `  refs: ${stats.refsCount} | folded: ${stats.foldedCount} | pinned: ${stats.pinnedCount}`,
             `  flushes: ${stats.flushCount} | faults: ${stats.faultCount} | saved: ~${stats.tokensSavedTotal.toLocaleString()} tokens`,
-            `  own-cache: turns=${m?.turns ?? 0} warmHit=${formatPercent(m?.warmCumulativeHitRate ?? 0)} overallHit=${formatPercent(m?.cumulativeHitRate ?? 0)}`,
+            m?.turns
+              ? `  provider cache: turns=${m.turns} warmHit=${m.warmTurns ? formatPercent(m.warmCumulativeHitRate) : "--"} overallHit=${formatPercent(m.cumulativeHitRate)}`
+              : "  provider cache: no usage reported",
           ];
           ctx.ui.notify(lines.join("\n"), "info");
           return;
@@ -549,20 +597,22 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
           return;
         }
         case "flush": {
-          const messages = ctx.sessionManager.buildSessionProjection().messages;
+          const messages = sessionMessages(ctx);
           const folded = active.forceBatchFold(
             messages,
-            buildRuntimeInfo(pi, ctx, observedCharsPerToken),
+            runtimeFor(ctx),
           );
           if (!folded.didFlush || !folded.checkpoint) {
-            ctx.ui.notify("pi-vctx: no eligible cold tool outputs to fold.", "info");
+            ctx.ui.notify(omp ? "◇ VCTX · No cold outputs to fold" : "pi-vctx: no eligible cold tool outputs to fold.", "info");
             return;
           }
           pendingFlushForMeter = true;
           pi.appendEntry(CHECKPOINT_ENTRY_TYPE, folded.checkpoint);
           updateStatusBar(ctx);
           ctx.ui.notify(
-            `pi-vctx flushed ${folded.foldedCount} tool result(s), reclaiming ~${folded.reclaimedTokens.toLocaleString()} tokens.`,
+            omp
+              ? omp.presentation.foldNotice(folded.foldedCount, folded.reclaimedTokens)
+              : `pi-vctx flushed ${folded.foldedCount} tool result(s), reclaiming ~${folded.reclaimedTokens.toLocaleString()} tokens.`,
             "info",
           );
           return;
@@ -599,4 +649,5 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
       }
     },
   });
+  return rehydrateFromSession;
 }

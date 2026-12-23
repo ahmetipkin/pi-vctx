@@ -47,21 +47,18 @@ export function computeCommonPrefixChars(a: string, b: string): number {
   return i;
 }
 
-export interface OwnCacheMeterOptions {
+interface MeterOptions {
   metricsPath?: string;
   safeRoot?: string;
+}
+
+export interface OwnCacheMeterOptions extends MeterOptions {
   maxHistory?: number;
 }
 
-/**
- * Own-cache accounting per arXiv:2611.22238:
- * Measures H_t = min(P_t, LCP_t) strictly against this session's own prior outbound payloads.
- */
-export class OwnCacheMeter {
+class CacheMeter {
   private readonly metricsPath?: string;
   private readonly safeRoot?: string;
-  private readonly maxHistory: number;
-  private priorPrompts: string[] = [];
   private turnCount = 0;
   private cumulativePromptTokens = 0;
   private cumulativeCacheHitTokens = 0;
@@ -74,63 +71,47 @@ export class OwnCacheMeter {
   private lastPinnedCount = 0;
   private lastFoldedCount = 0;
 
-  constructor(options: OwnCacheMeterOptions = {}) {
+  constructor(options: MeterOptions = {}) {
     this.metricsPath = options.metricsPath;
     this.safeRoot = options.safeRoot;
-    this.maxHistory = options.maxHistory ?? 8;
   }
 
-  recordRequest(payload: unknown, snapshot: MeterSnapshotInput = {}): MeterTurnRecord {
-    const serialized = serializePayloadForPrefix(payload);
-    const promptTokens = estimateTextTokens(serialized);
-    const isFirstTurn = this.turnCount === 0;
-
-    let maxLcpChars = 0;
-    for (const prior of this.priorPrompts) {
-      const common = computeCommonPrefixChars(serialized, prior);
-      if (common > maxLcpChars) {
-        maxLcpChars = common;
-      }
-    }
-
-    const lcpTokens = Math.floor(maxLcpChars / 4);
-    const cacheHitTokens = Math.min(promptTokens, lcpTokens);
+  protected accumulate(promptTokens: number, cacheHitTokens: number): void {
     const hitRate = promptTokens > 0 ? cacheHitTokens / promptTokens : 0;
-
     this.turnCount += 1;
     this.cumulativePromptTokens += promptTokens;
     this.cumulativeCacheHitTokens += cacheHitTokens;
     this.lastTurnHitRate = hitRate;
 
-    if (!isFirstTurn) {
+    if (this.turnCount > 1) {
       this.warmTurns += 1;
       this.warmPromptTokens += promptTokens;
       this.warmCacheHitTokens += cacheHitTokens;
     }
+  }
 
+  protected record<T extends { lcpTokens: number } | { source: "provider" }>(
+    promptTokens: number, cacheHitTokens: number, snapshot: MeterSnapshotInput, detail: T,
+  ) {
+    this.accumulate(promptTokens, cacheHitTokens);
     if (snapshot.flushCount !== undefined) this.lastFlushCount = snapshot.flushCount;
     if (snapshot.faultCount !== undefined) this.lastFaultCount = snapshot.faultCount;
     if (snapshot.pinnedCount !== undefined) this.lastPinnedCount = snapshot.pinnedCount;
     if (snapshot.foldedCount !== undefined) this.lastFoldedCount = snapshot.foldedCount;
-
-    this.priorPrompts.push(serialized);
-    if (this.priorPrompts.length > this.maxHistory) {
-      this.priorPrompts.shift();
-    }
 
     const cumulativeHitRate =
       this.cumulativePromptTokens > 0
         ? this.cumulativeCacheHitTokens / this.cumulativePromptTokens
         : 0;
 
-    const record: MeterTurnRecord = {
+    const record = {
       turn: this.turnCount,
       timestamp: new Date().toISOString(),
       promptTokens,
-      lcpTokens,
+      ...detail,
       cacheHitTokens,
-      hitRate,
-      isFirstTurn,
+      hitRate: this.lastTurnHitRate,
+      isFirstTurn: this.turnCount === 1,
       didFlush: snapshot.didFlush ?? false,
       cumulativePromptTokens: this.cumulativePromptTokens,
       cumulativeCacheHitTokens: this.cumulativeCacheHitTokens,
@@ -169,7 +150,6 @@ export class OwnCacheMeter {
   }
 
   reset(): void {
-    this.priorPrompts = [];
     this.turnCount = 0;
     this.cumulativePromptTokens = 0;
     this.cumulativeCacheHitTokens = 0;
@@ -181,5 +161,71 @@ export class OwnCacheMeter {
     this.lastFaultCount = 0;
     this.lastPinnedCount = 0;
     this.lastFoldedCount = 0;
+  }
+}
+
+interface ProviderUsage {
+  input: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+// Pi and OMP report uncached input, cache reads and cache writes separately.
+export function providerPromptTokens(usage: ProviderUsage): number {
+  return usage.input + usage.cacheRead + usage.cacheWrite;
+}
+
+export class ProviderUsageMeter extends CacheMeter {
+  restoreUsage(usage: ProviderUsage): void {
+    const prompt = providerPromptTokens(usage);
+    if (prompt > 0) this.accumulate(prompt, usage.cacheRead);
+  }
+
+  recordUsage(usage: ProviderUsage, snapshot: MeterSnapshotInput = {}) {
+    const prompt = providerPromptTokens(usage);
+    if (!(prompt > 0)) return;
+    return this.record(prompt, usage.cacheRead, snapshot, {
+      source: "provider", cacheWriteTokens: usage.cacheWrite,
+    });
+  }
+}
+
+/**
+ * Own-cache accounting per arXiv:2611.22238:
+ * Measures H_t = min(P_t, LCP_t) strictly against this session's own prior outbound payloads.
+ */
+export class OwnCacheMeter extends CacheMeter {
+  private readonly maxHistory: number;
+  private priorPrompts: string[] = [];
+
+  constructor(options: OwnCacheMeterOptions = {}) {
+    super(options);
+    this.maxHistory = options.maxHistory ?? 8;
+  }
+
+  recordRequest(payload: unknown, snapshot: MeterSnapshotInput = {}): MeterTurnRecord {
+    const serialized = serializePayloadForPrefix(payload);
+    const promptTokens = estimateTextTokens(serialized);
+
+    let maxLcpChars = 0;
+    for (const prior of this.priorPrompts) {
+      const common = computeCommonPrefixChars(serialized, prior);
+      if (common > maxLcpChars) {
+        maxLcpChars = common;
+      }
+    }
+
+    const lcpTokens = Math.floor(maxLcpChars / 4);
+    const cacheHitTokens = Math.min(promptTokens, lcpTokens);
+    this.priorPrompts.push(serialized);
+    if (this.priorPrompts.length > this.maxHistory) {
+      this.priorPrompts.shift();
+    }
+    return this.record(promptTokens, cacheHitTokens, snapshot, { lcpTokens });
+  }
+
+  override reset(): void {
+    super.reset();
+    this.priorPrompts = [];
   }
 }

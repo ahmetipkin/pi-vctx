@@ -85,6 +85,7 @@ function readLatestVctxMetrics(workDir: string): MeterSummary | undefined {
     for (const line of lines) {
       try {
         const parsed = JSON.parse(line) as Record<string, unknown>;
+        if (parsed.source !== "provider") continue;
         last = parsed;
         if (parsed.isFirstTurn === false) {
           warmPrompt += Number(parsed.promptTokens ?? 0);
@@ -503,8 +504,8 @@ async function main(): Promise<void> {
         taskResults.push(res);
 
         const meterInfo = res.meter
-          ? `ownHit=${pct(res.meter.warmCumulativeHitRate)} flushes=${res.meter.flushCount} folded=${res.meter.foldedCount} faults=${res.meter.faultCount} pins=${res.meter.pinnedCount}`
-          : "ownHit=n/a";
+          ? `meterWarmHit=${pct(res.meter.warmCumulativeHitRate)} flushes=${res.meter.flushCount} folded=${res.meter.foldedCount} faults=${res.meter.faultCount} pins=${res.meter.pinnedCount}`
+          : "meterWarmHit=n/a";
         const cmpInfo = `cmp=${res.compactions}${res.compactionsAborted > 0 ? `(cancel=${res.compactionsAborted})` : ""} (${(res.compactionDurationMs / 1000).toFixed(1)}s, $${res.compactionCostUsd.toFixed(5)})`;
 
         console.log(

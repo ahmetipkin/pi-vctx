@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { VirtualContextStore } from "../src/core/store.ts";
+import * as presentation from "../src/omp-ui.ts";
 import piVctxExtension, {
   formatAutoFlushNotification,
   formatFlushReason,
+  registerVctx,
 } from "../src/index.ts";
 
 type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown;
@@ -33,8 +35,9 @@ interface MockHarnessOptions {
   provider?: string;
   baseUrl?: string;
   cost?: { input: number; cacheRead: number; cacheWrite: number };
-  branchEntries?: Array<{ type: string; customType?: string; data?: unknown }>;
+  branchEntries?: Array<{ type: string; customType?: string; data?: unknown; message?: unknown }>;
   projectionMessages?: Array<Record<string, unknown>>;
+  ompThreshold?: number;
 }
 
 function createMockHarness(options: MockHarnessOptions) {
@@ -78,7 +81,7 @@ function createMockHarness(options: MockHarnessOptions) {
       cost: options.cost ?? { input: 3, cacheRead: 0.3, cacheWrite: 3.75 },
     },
     getSystemPrompt() {
-      return "You are a coding assistant.";
+      return options.ompThreshold ? ["First section", "Second section"] : "You are a coding assistant.";
     },
     sessionManager: {
       getSessionId() {
@@ -87,7 +90,7 @@ function createMockHarness(options: MockHarnessOptions) {
       getBranch() {
         return branchEntries;
       },
-      buildSessionProjection() {
+      [options.ompThreshold ? "buildSessionContext" : "buildSessionProjection"]() {
         return { messages: projectionMessages };
       },
     },
@@ -101,9 +104,20 @@ function createMockHarness(options: MockHarnessOptions) {
     },
   } as unknown as ExtensionContext;
 
-  piVctxExtension(pi);
+  const omp = {
+    storageRoot: path.join(options.cwd, "agent", "vctx"),
+    thresholdTokens: options.ompThreshold,
+    thresholdCompaction: false,
+    presentation,
+  };
+  if (options.ompThreshold) {
+    registerVctx(pi, omp);
+  } else {
+    piVctxExtension(pi);
+  }
 
   return {
+    omp,
     emit(eventName: string, event: unknown) {
       const handler = handlers.get(eventName);
       assert.ok(handler, `expected handler for ${eventName}`);
@@ -122,7 +136,7 @@ function createMockHarness(options: MockHarnessOptions) {
     setSessionId(id: string) {
       currentSessionId = id;
     },
-    setBranchEntries(entries: Array<{ type: string; customType?: string; data?: unknown }>) {
+    setBranchEntries(entries: NonNullable<MockHarnessOptions["branchEntries"]>) {
       branchEntries = entries;
     },
     setProjectionMessages(msgs: Array<Record<string, unknown>>) {
@@ -322,6 +336,114 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
     }
   });
 
+  it("restores provider totals from the active branch without logging prior or empty responses", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "vctx-usage-"));
+    try {
+      const harness = createMockHarness({ cwd, sessionId: "usage", hasUI: true });
+      const response = (input: number, cacheRead: number, cacheWrite = 0) => ({
+        type: "message", message: { role: "assistant", usage: { input, cacheRead, cacheWrite, output: 500 } },
+      });
+      harness.setBranchEntries([response(10, 90), response(0, 0), response(10, 40, 50)]);
+      harness.emit("session_start", {});
+      await harness.runCommand("vctx", "status");
+      assert.match(harness.notifications.at(-1)!.message, /provider cache: turns=2 warmHit=40.0% overallHit=65.0%/);
+      harness.setBranchEntries([response(100, 0)]);
+      harness.emit("session_tree", {});
+      harness.emit("message_end", { message: { role: "toolResult" } });
+      harness.emit("message_end", { message: { role: "assistant" } });
+      harness.emit("message_end", response(0, 0));
+      harness.emit("message_end", response(152, 148_463));
+      const file = path.join(cwd, ".pi", "vctx", "usage", "metrics.jsonl");
+      const row = JSON.parse(readFileSync(file, "utf8"));
+      assert.equal(row.source, "provider");
+      assert.equal(row.turn, 2);
+      assert.equal(row.promptTokens, 148_615);
+      assert.equal(row.cacheHitTokens, 148_463);
+      assert.equal(row.hitRate, 148_463 / 148_615);
+      assert.equal(row.cumulativeHitRate, 148_463 / 148_715);
+      assert.equal(row.isFirstTurn, false);
+      assert.equal(row.lcpTokens, undefined);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("shows warm reuse only for API sessions in OMP", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "vctx-omp-display-"));
+    try {
+      for (const local of [true, false]) {
+        const harness = createMockHarness({
+          cwd, sessionId: local ? "local" : "api", hasUI: true, ompThreshold: 30_000,
+          ...(local && { provider: "llama.cpp", baseUrl: "http://127.0.0.1:8080/v1",
+            cost: { input: 0, cacheRead: 0, cacheWrite: 0 } }),
+        });
+        harness.emit("message_end", { message: {
+          role: "assistant", usage: { input: 100, cacheRead: 0, cacheWrite: 0 },
+        } });
+        harness.emit("message_end", { message: {
+          role: "assistant", usage: { input: 10, cacheRead: 150, cacheWrite: 40 },
+        } });
+        await harness.runCommand("vctx", "status");
+        const message = harness.notifications.at(-1)!.message;
+        if (local) {
+          assert.doesNotMatch(message, /Reuse|Pricing/);
+          assert.doesNotMatch(harness.statuses.at(-1)!.text, /reuse/);
+        } else {
+          assert.match(message, /75.0% warm.*50.0% overall/s);
+          assert.match(harness.statuses.at(-1)!.text, /75% reuse/);
+        }
+      }
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
+  it("projects OMP context, restores refs and leaves manual and recovery compaction to the host", async () => {
+    const cwd = mkdtempSync(path.join(tmpdir(), "vctx-omp-"));
+    try {
+      const { messages, toolEvents } = buildFlushMessages(14, 120);
+      const harness = createMockHarness({
+        cwd, sessionId: "omp", hasUI: true, contextWindow: 100_000,
+        ompThreshold: 30_000, projectionMessages: messages,
+      });
+      harness.emit("session_start", {});
+      for (const event of toolEvents) harness.emit("tool_result", event);
+      await harness.runCommand("vctx", "status");
+      const ready = harness.notifications.at(-1)!.message;
+      assert.match(ready, /Window +30,?000 tokens/);
+      assert.match(harness.statuses.at(-1)!.text, /Ready/);
+      assert.doesNotMatch(ready, /Reuse|cache:--/);
+      // OMP's pre-compaction event has no reason, even for recovery attempts.
+      assert.equal(harness.emit("session_before_compact", {}), undefined);
+      const projected = harness.emit("context", { messages }) as { messages: unknown[] };
+      assert.match(JSON.stringify(projected.messages), /Paged out #obs_001/);
+      assert.doesNotMatch(JSON.stringify(messages), /Paged out/);
+      assert.match(harness.notifications.at(-1)!.message, /~[\d.]+k tokens saved · \d+ folded/);
+      assert.match(harness.statuses.at(-1)!.text, /~[\d.]+k saved/);
+      const response = (input: number) => ({ message: {
+        role: "assistant", usage: { input, cacheRead: 0, cacheWrite: 0 },
+      } });
+      harness.emit("message_end", response(0));
+      harness.emit("message_end", response(300));
+      harness.emit("message_end", response(400));
+      const metrics = path.join(harness.omp.storageRoot, "omp", "metrics.jsonl");
+      const rows = readFileSync(metrics, "utf8").trim().split("\n").map(line => JSON.parse(line));
+      assert.deepEqual(rows.map(row => [row.turn, row.didFlush, row.flushCount]), [[1, true, 1], [2, false, 1]]);
+      harness.omp.thresholdCompaction = true;
+      assert.deepEqual(harness.emit("session_before_compact", {}), { cancel: true });
+      harness.omp.thresholdCompaction = false;
+      assert.equal(harness.emit("session_before_compact", {}), undefined);
+      const paged = await harness.callTool("read_ref", { id: "obs_001" });
+      assert.match(paged.content[0]!.text, /file_1.ts line 1:/);
+      await harness.runCommand("vctx", "status");
+      assert.match(harness.notifications.at(-1)!.message, /1 pinned/);
+      await harness.runCommand("vctx", "flush");
+      assert.match(harness.notifications.at(-1)!.message, /No cold outputs to fold/);
+    } finally {
+      rmSync(cwd, { recursive: true, force: true });
+    }
+  });
+
   it("handles session_before_compact Cases A, B, C, manual/retry passthrough, and VCTX_INTERCEPT_COMPACT=0", () => {
     const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-ext-compact-"));
     try {
@@ -447,7 +569,7 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
     }
   });
 
-  it("calibrates charsPerToken from message content rather than inflated JSON payloads in local mode", () => {
+  it("calibrates local charsPerToken from projected messages and reported prompt usage", () => {
     const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-ext-calib-"));
     try {
       const harness = createMockHarness({
@@ -465,18 +587,7 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
       for (const te of turn1.toolEvents) harness.emit("tool_result", te);
       assert.equal(harness.emit("context_with_system", { messages: turn1.messages }), undefined);
 
-      // Simulate a bloated JSON provider request (huge tool schemas, 3x the raw text chars!)
-      const hugeToolSchemas = Array.from({ length: 40 }, (_, i) => ({
-        name: `tool_${i}`,
-        description: "x".repeat(2_000),
-      }));
-      harness.emit("before_provider_request", {
-        payload: { model: "local", tools: hugeToolSchemas, messages: turn1.messages },
-      });
-
-      // Provider reports realistic ~14,500 input tokens (matching ~4 chars/token on messages).
-      // Before the fix, lastOutboundPayloadChars included hugeToolSchemas and pushed
-      // observedCharsPerToken up to ~7-8, causing 0.65 local flush to miss!
+      // The provider reports ~4 chars/token on projected messages.
       harness.emit("message_end", {
         message: {
           role: "assistant",
@@ -496,7 +607,7 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
     }
   });
 
-  it("supports VCTX_HSA_EMPTY_WRAP=0 and never crashes before_provider_request if metrics path is a symlink", () => {
+  it("supports VCTX_HSA_EMPTY_WRAP=0 and never crashes message_end if metrics path is a symlink", () => {
     const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-ext-toggles-"));
     try {
       withEnv({ VCTX_HSA_EMPTY_WRAP: "0" }, () => {
@@ -515,7 +626,7 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
         assert.equal(res, undefined, "HSA empty wrap must be skipped when VCTX_HSA_EMPTY_WRAP=0");
       });
 
-      // Symlinked metrics.jsonl must not crash before_provider_request.
+      // A symlinked log must not interrupt the response or overwrite another file.
       const outside = path.join(tempDir, "outside.txt");
       writeFileSync(outside, "safe", "utf8");
       const sessDir = path.join(tempDir, ".pi", "vctx", "symlink-metrics");
@@ -528,8 +639,11 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
         hasUI: false,
       });
       assert.doesNotThrow(() => {
-        harness2.emit("before_provider_request", { payload: { messages: [] } });
+        harness2.emit("message_end", { message: {
+          role: "assistant", usage: { input: 10, cacheRead: 0, cacheWrite: 0 },
+        } });
       });
+      assert.equal(readFileSync(outside, "utf8"), "safe");
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
