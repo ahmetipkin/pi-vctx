@@ -175,6 +175,15 @@ Check `/vctx status` for the effective OMP threshold. Refs and metrics live unde
 
 ---
 
+## Contributors
+
+Thanks to everyone who has helped improve pi-vctx:
+
+- [@drg407](https://github.com/drg407): security audits and archive hardening ([#1](https://github.com/nethangabrielb/pi-vctx/issues/1), [#3](https://github.com/nethangabrielb/pi-vctx/issues/3), [#7](https://github.com/nethangabrielb/pi-vctx/issues/7))
+- [@aj3423](https://github.com/aj3423): reported the silent compaction fallback ([#8](https://github.com/nethangabrielb/pi-vctx/issues/8))
+
+---
+
 ## License
 
 [MIT](./LICENSE) © 2026 nethangabrielb
