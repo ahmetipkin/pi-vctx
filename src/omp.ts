@@ -2,6 +2,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { registerVctx } from "./index.ts";
+import { describeOmpCall } from "./omp-capsule.ts";
 import * as presentation from "./omp-ui.ts";
 
 // OMP supplies the shared Pi hooks plus these host-specific capabilities.
@@ -36,6 +37,7 @@ export default function ompVctxExtension(pi: OmpAPI): void {
     thresholdTokens: undefined as number | undefined,
     thresholdCompaction: false,
     presentation,
+    describeCall: describeOmpCall,
   };
   // A breakdown counts the whole session, so only request it on startup/model changes.
   let modelKey: string | undefined;

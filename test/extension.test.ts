@@ -648,4 +648,42 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
       rmSync(tempDir, { recursive: true, force: true });
     }
   });
+
+  it("runs the v2 engine only when VCTX_ENGINE=2, through flush, resume and branch switch", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-ext-v2-"));
+    const messages: Array<Record<string, unknown>> = [{ role: "user", content: [{ type: "text", text: "go" }], timestamp: 1 }];
+    for (let n = 1; n <= 40; n++) {
+      messages.push(
+        { role: "assistant", timestamp: n + 1, content: [{ type: "toolCall", id: `c${n}`, name: "eval", arguments: { title: `Step ${n}`, code: "x" } }] },
+        { role: "toolResult", toolCallId: `c${n}`, toolName: "eval", isError: false, timestamp: n + 1, content: [{ type: "text", text: `row ${n} of the output\n`.repeat(350) }] },
+      );
+    }
+    const options = { cwd: tempDir, sessionId: "v2", hasUI: true, ompThreshold: 60_000, contextWindow: 200_000, projectionMessages: messages };
+    try {
+      const old = createMockHarness({ ...options, sessionId: "default-engine" });
+      old.emit("context", { messages });
+      assert.equal((old.appendedEntries[0]?.data as { version: number }).version, 1);
+
+      await withEnv({ VCTX_ENGINE: "2" }, async () => {
+        const first = createMockHarness(options);
+        const sent = first.emit("context", { messages }) as { messages: Array<Record<string, unknown>> };
+        assert.ok(sent.messages.length < messages.length);
+        const entry = first.appendedEntries[0]!;
+        assert.equal((entry.data as { version: number }).version, 2);
+        const page = await first.callTool("read_ref", { id: "gen_001" });
+        assert.match(page.content[0]!.text, /Step 1/);
+        await first.runCommand("vctx", "status");
+
+        const second = createMockHarness({ ...options, branchEntries: [{ type: "custom", ...entry }] });
+        second.emit("session_start", {});
+        assert.deepEqual(second.emit("context", { messages }), sent);
+        second.setBranchEntries([]);
+        second.emit("session_tree", {});
+        second.emit("context", { messages: messages.slice(0, 5) });
+        assert.equal(second.appendedEntries.length, 0);
+      });
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
 });

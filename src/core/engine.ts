@@ -14,6 +14,7 @@ import {
   VirtualContextStore,
 } from "./store.ts";
 import type {
+  ContextEngine,
   EmergencyFoldEstimate,
   EngineCheckpoint,
   EngineConfig,
@@ -204,7 +205,7 @@ function isCheckpointObject(value: unknown): value is EngineCheckpoint {
   );
 }
 
-export class VirtualContextEngine {
+export class VirtualContextEngine implements ContextEngine {
   readonly config: EngineConfig;
   readonly store: VirtualContextStore;
 
