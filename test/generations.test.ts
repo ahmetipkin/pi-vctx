@@ -108,6 +108,21 @@ describe("GenerationalEngine", () => {
     assert.deepEqual(readFileSync(path.join(e.store.refsDir, `${shot}.png`)), png);
   });
 
+  it("recovers an archived line that is longer than one page", () => {
+    const e = new GenerationalEngine({ sessionId: `s${++session}`, storageRoot: root, maxReadRefBytes: 500 }, describeOmpCall);
+    const line = Array.from({ length: 400 }, (_, i) => `k${i}`).join(",");
+    e.forceBatchFold([user(1), ...turn(1, { output: line, code: "x" }), ...Array.from({ length: 20 }, (_, i) => turn(i + 2)).flat()], runtime);
+    let text = "";
+    let page = e.pageInAndPin("obs_001");
+    for (let i = 0; i < 20 && page.truncated; i++) {
+      text += page.text;
+      assert.match(page.text, new RegExp(`startLine=${page.nextStartLine}`));
+      page = e.pageInAndPin("obs_001", page.nextStartLine, undefined, page.nextByteOffset);
+    }
+    text += page.text;
+    for (const key of ["k0", "k200", "k399"]) assert.ok(text.includes(key), `${key} was lost`);
+  });
+
   it("shows a result of a few lines instead of making the model fetch it", () => {
     const answer = "decision: both targets, keep credentials\n".repeat(20).trim();
     const projected = engine().forceBatchFold([user(1), ...turn(1, { output: answer }), ...Array.from({ length: 20 }, (_, i) => turn(i + 2)).flat()], runtime).messages;

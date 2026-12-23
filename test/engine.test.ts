@@ -831,6 +831,38 @@ describe("VirtualContextEngine", () => {
     }
   });
 
+  it("rejects checkpoints with non-finite nextRefSeq instead of poisoning the sequence", () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-nonfinite-seq-"));
+    try {
+      const baseCheckpoint = {
+        version: 1,
+        sessionId: "nonfinite-session",
+        nextRefSeq: Number.NaN,
+        foldedMap: {},
+        pinnedArtifacts: [],
+        refs: {},
+        toolCallToRef: {},
+        manifest: [],
+        flushCount: 0,
+        faultCount: 0,
+        tokensSavedTotal: 0,
+      };
+      for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+        const engine = new VirtualContextEngine({
+          sessionId: "nonfinite-session",
+          storageRoot: tempDir,
+          hotWindowTurns: 1,
+          minBatchTokens: 500,
+        });
+        assert.equal(engine.restoreFromCheckpoints([{ ...baseCheckpoint, nextRefSeq: bad }]), false);
+        // Sequence must stay finite: a subsequent fold must not produce obs_NaN.
+        assert.ok(Number.isFinite((engine as unknown as { nextRefSeq: number }).nextRefSeq));
+      }
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps src/core strictly Pi-agnostic with zero Pi imports", () => {
     const coreDir = path.resolve(import.meta.dirname, "../src/core");
     const files = readdirSync(coreDir).filter((name) => name.endsWith(".ts"));

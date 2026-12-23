@@ -44,7 +44,12 @@ export default function ompVctxExtension(pi: OmpAPI): void {
   const refreshBudget = async (_event: unknown, ctx: ExtensionContext) => {
     const key = `${ctx.model?.provider}/${ctx.model?.id}/${ctx.model?.contextWindow}`;
     if (modelKey === key) return;
-    const breakdown = await (ctx as OmpContext).getContextBreakdown();
+    let breakdown: Awaited<ReturnType<OmpContext["getContextBreakdown"]>>;
+    try {
+      breakdown = await (ctx as OmpContext).getContextBreakdown();
+    } catch {
+      // A missing or failing breakdown leaves the model's own window in charge. The next event tries again.
+    }
     runtime.thresholdTokens = breakdown?.thresholdTokens;
     modelKey = breakdown ? key : undefined;
   };

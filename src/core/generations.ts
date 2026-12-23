@@ -193,15 +193,16 @@ export class GenerationalEngine implements ContextEngine {
     };
   }
 
-  pageInAndPin(id: string, startLine?: number, endLine?: number): PageInResult {
+  pageInAndPin(id: string, startLine?: number, endLine?: number, startByteOffset?: number): PageInResult {
     const refId = id.trim();
     const maxBytes = this.config.maxReadRefBytes > 0 ? this.config.maxReadRefBytes : undefined;
     const isManifest = refId === "manifest";
     const generation = this.generations.find((g) => g.id === refId);
     const read = isManifest || generation
-      ? sliceTextLines(generation ? this.capsuleText(generation) : this.getManifestText(), startLine, endLine, maxBytes)
-      : this.store.readRef(refId, startLine, endLine, { maxBytes });
-    const more = read.nextStartLine === undefined ? "" : `\n[... truncated | Call read_ref("${refId}", startLine=${read.nextStartLine}) for remaining lines]`;
+      ? sliceTextLines(generation ? this.capsuleText(generation) : this.getManifestText(), startLine, endLine, maxBytes, startByteOffset)
+      : this.store.readRef(refId, startLine, endLine, { maxBytes, startByteOffset });
+    const offset = read.nextByteOffset === undefined ? "" : `, startByteOffset=${read.nextByteOffset}`;
+    const more = read.nextStartLine === undefined ? "" : `\n[... truncated | Call read_ref("${refId}", startLine=${read.nextStartLine}${offset}) for the rest]`;
     return {
       found: read.found,
       isManifest,
@@ -213,6 +214,7 @@ export class GenerationalEngine implements ContextEngine {
       faultRecorded: false,
       truncated: read.truncated,
       nextStartLine: read.nextStartLine,
+      nextByteOffset: read.nextByteOffset,
     };
   }
 
