@@ -12,7 +12,7 @@ export function isFullCheckpoint(value: unknown): value is EngineCheckpoint {
     isObject(value) &&
     value.version === 1 &&
     typeof value.sessionId === "string" &&
-    typeof value.nextRefSeq === "number" &&
+    Number.isFinite(value.nextRefSeq) &&
     isObject(value.foldedMap) &&
     Array.isArray(value.pinnedArtifacts) &&
     isObject(value.refs) &&
@@ -24,17 +24,23 @@ export function isFullCheckpoint(value: unknown): value is EngineCheckpoint {
 export function isCheckpointDelta(value: unknown): value is CheckpointDelta {
   return (
     isObject(value) &&
-    value.version === 2 &&
+    value.version === 1 &&
+    value.kind === "delta" &&
     typeof value.id === "string" &&
     typeof value.base === "string" &&
     typeof value.sessionId === "string" &&
-    typeof value.nextRefSeq === "number" &&
+    Number.isFinite(value.nextRefSeq) &&
     typeof value.flushCount === "number" &&
     typeof value.faultCount === "number" &&
     typeof value.tokensSavedTotal === "number" &&
     [value.foldedMap, value.refs, value.toolCallToRef].every((map) => map === undefined || isObject(map)) &&
     [value.pinned, value.unpinned, value.manifest].every((list) => list === undefined || Array.isArray(list))
   );
+}
+
+/** An entry of the v2 engine, which a session has if it once ran with that engine. */
+function isGenerationEntry(value: unknown): boolean {
+  return isObject(value) && value.version === 2 && isObject(value.generation);
 }
 
 /** Full checkpoints carry no id, so the delta after one names it by its counters and sizes. */
@@ -97,7 +103,8 @@ function diff(previous: EngineCheckpoint, base: string, next: EngineCheckpoint):
   const unpinned = previous.pinnedArtifacts.filter((key) => !pinsAfter.has(key));
 
   return {
-    version: 2,
+    version: 1,
+    kind: "delta",
     id: randomUUID(),
     base,
     sessionId: next.sessionId,
@@ -198,6 +205,7 @@ export class CheckpointLog {
 
     for (const entry of entries) {
       if (isObject(entry) && typeof entry.sessionId === "string" && entry.sessionId !== sessionId) continue;
+      if (isGenerationEntry(entry)) continue;
       if (isFullCheckpoint(entry)) {
         builder = new StateBuilder(entry);
         lastId = fullCheckpointId(entry);

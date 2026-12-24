@@ -8,11 +8,14 @@ import {
   detectGateMode,
   estimateMessagesTokens,
   estimateTextTokens,
+  GenerationalEngine,
   providerPromptTokens,
   ProviderUsageMeter,
   VirtualContextEngine,
   VirtualContextStore,
-  type EngineCheckpoint,
+  type AnyCheckpoint,
+  type CallDescriber,
+  type ContextEngine,
   type EngineConfigInput,
   type GateDecisionReason,
   type GateMode,
@@ -43,6 +46,13 @@ const ReadRefParams = Type.Object({
     Type.Integer({
       minimum: 1,
       description: "Optional 1-indexed inclusive ending line number.",
+    }),
+  ),
+  startByteOffset: Type.Optional(
+    Type.Integer({
+      minimum: 0,
+      description:
+        "Optional byte offset into the startLine line, for resuming a long line truncated by the byte cap.",
     }),
   ),
 });
@@ -157,6 +167,7 @@ interface OmpRuntime {
   thresholdTokens?: number;
   thresholdCompaction: boolean;
   presentation: typeof OmpPresentation;
+  describeCall?: CallDescriber;
 }
 
 function resolveEffectiveContextWindow(pi: ExtensionAPI, ctx: ExtensionContext, omp?: OmpRuntime): number {
@@ -272,7 +283,7 @@ export default function piVctxExtension(pi: ExtensionAPI): void {
 }
 
 export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
-  let engine: VirtualContextEngine | undefined;
+  let engine: ContextEngine | undefined;
   let checkpointLog = new CheckpointLog();
   let meter: ProviderUsageMeter | undefined;
   let pendingFlushForMeter = false;
@@ -288,11 +299,16 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     return manager.buildSessionContext().messages;
   };
 
-  const ensureEngine = (ctx: ExtensionContext): VirtualContextEngine => {
+  const createEngine = (config: EngineConfigInput): ContextEngine =>
+    process.env.VCTX_ENGINE?.trim() === "2"
+      ? new GenerationalEngine(config, omp?.describeCall)
+      : new VirtualContextEngine(config);
+
+  const ensureEngine = (ctx: ExtensionContext): ContextEngine => {
     const sessionId = ctx.sessionManager.getSessionId() || "default";
     if (!engine || engine.config.sessionId !== sessionId) {
       const config = buildConfig(sessionId, ctx.cwd, omp?.storageRoot);
-      engine = new VirtualContextEngine(config);
+      engine = createEngine(config);
       checkpointLog = new CheckpointLog();
       meter = new ProviderUsageMeter({
         metricsPath: engine.store.metricsPath,
@@ -305,7 +321,13 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     return engine;
   };
 
-  const saveCheckpoint = (checkpoint: EngineCheckpoint): void => {
+  const saveCheckpoint = (checkpoint: AnyCheckpoint | undefined): void => {
+    if (!checkpoint) return;
+    if (checkpoint.version === 2) {
+      // The v2 engine already saves only its newest generation.
+      pi.appendEntry(CHECKPOINT_ENTRY_TYPE, checkpoint);
+      return;
+    }
     checkpointLog.save(checkpoint, (entry) => pi.appendEntry(CHECKPOINT_ENTRY_TYPE, entry));
   };
 
@@ -342,7 +364,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
         }
       }
     }
-    engine = new VirtualContextEngine(config);
+    engine = createEngine(config);
     meter = new ProviderUsageMeter({
       metricsPath: engine.store.metricsPath,
       safeRoot: engine.store.storageRoot,
@@ -361,13 +383,17 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
       }
     }
     checkpointLog = new CheckpointLog();
-    const { checkpoint, damaged } = checkpointLog.restore(checkpoints, sessionId);
-    engine.restoreFromCheckpoints(checkpoint ? [checkpoint] : []);
-    if (damaged && ctx.hasUI) {
-      ctx.ui.notify(
-        "pi-vctx: a saved checkpoint is missing or unreadable. Restored the rest; the next checkpoint saves the full state.",
-        "warning",
-      );
+    if (engine instanceof GenerationalEngine) {
+      engine.restoreFromCheckpoints(checkpoints);
+    } else {
+      const { checkpoint, damaged } = checkpointLog.restore(checkpoints, sessionId);
+      engine.restoreFromCheckpoints(checkpoint ? [checkpoint] : []);
+      if (damaged && ctx.hasUI) {
+        ctx.ui.notify(
+          "pi-vctx: a saved checkpoint is missing or unreadable. Restored the rest; the next checkpoint saves the full state.",
+          "warning",
+        );
+      }
     }
     updateStatusBar(ctx);
   };
@@ -498,6 +524,12 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     // Case C: Not enough eligible cold tokens for a meaningful batch -> fall back to Pi compaction
     // instead of thrashing 1 file per turn.
     if (!estimate.canFold) {
+      if (ctx.hasUI) {
+        ctx.ui.notify(
+          `pi-vctx can free only ~${Math.round(estimate.reclaimableTokens).toLocaleString()} tokens, so built-in compaction is running instead.`,
+          "info",
+        );
+      }
       return undefined;
     }
 
@@ -538,7 +570,12 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
     },
     async execute(_toolCallId, params, _signal, _onUpdate, ctx) {
       const active = ensureEngine(ctx);
-      const paged = active.pageInAndPin(params.id, params.startLine, params.endLine);
+      const paged = active.pageInAndPin(
+        params.id,
+        params.startLine,
+        params.endLine,
+        params.startByteOffset,
+      );
 
       if (paged.checkpoint) {
         saveCheckpoint(paged.checkpoint);
@@ -556,6 +593,7 @@ export function registerVctx(pi: ExtensionAPI, omp?: OmpRuntime) {
           artifactKey: paged.artifactKey,
           truncated: paged.truncated,
           nextStartLine: paged.nextStartLine,
+          nextByteOffset: paged.nextByteOffset,
         },
         isError: !paged.found,
       };

@@ -72,9 +72,10 @@ bench/
 | `VCTX_ESTIMATED_REMAINING_TURNS` | `12` | Remaining turn horizon `R_est` (API mode) |
 | `VCTX_HARD_CEILING` | `0.80` | Hard safety ceiling ratio of effective window (API mode; imminent overflow bypass at `0.95`) |
 | `VCTX_LOCAL_HIGH_WATER` | `0.65` | High-water ratio of effective window (local fixed-KV mode; imminent overflow bypass at `0.95`) |
+| `VCTX_ENGINE` | `1` | Set to `2` for the experimental engine, which archives whole old turns into append-only capsules instead of folding tool results. It has no pins. |
 | `VCTX_MODE` | `auto` | Gate mode: `auto`, `api`, or `local` |
 | `VCTX_READ_REF_MAX_BYTES` | `32768` | Maximum UTF-8 bytes returned per `read_ref` call before paginating (`0` disables cap) |
-| `VCTX_RETENTION_DAYS` | `7` | Auto-prune expired session directories under `.pi/vctx/` on `session_start` (`0` disables pruning) |
+| `VCTX_RETENTION_DAYS` | `7` | On `session_start`, remove session directories under `.pi/vctx/` older than this that hold no archived output (`0` disables). Archived output is always kept so old sessions can resume; delete a session's directory yourself to free the space. |
 | `VCTX_HSA_EMPTY_WRAP` | `true` | Wrap silent empty non-error search results in explicit `EMPTY_RESULT` envelopes (`0`/`false` disables) |
 | `VCTX_INTERCEPT_COMPACT` | `true` | Intercept auto-compaction via `session_before_compact` (`0`/`false` disables) |
 
@@ -88,7 +89,7 @@ In `auto` mode, local providers (`llama.cpp`, `ollama`, `vllm`, `sglang`, `lmstu
 
 ### Tool `read_ref`
 
-`read_ref({ id: "obs_001", startLine?, endLine? })` retrieves paged-out L3 output from disk and pins its artifact key. Pass `id: "manifest"` to read the L2 event ledger.
+`read_ref({ id: "obs_001", startLine?, endLine?, startByteOffset? })` retrieves paged-out L3 output from disk and pins its artifact key. A line longer than one page continues with the `startByteOffset` shown at the end of the page. Pass `id: "manifest"` to read the L2 event ledger.
 
 ### Command `/vctx`
 
@@ -131,9 +132,21 @@ Stayed completely passive for 128 turns (`0` flushes), then fired **1 atomic bat
 
 ---
 
+## Installing in Pi
+
+```bash
+pi install npm:pi-vctx
+```
+
+To upgrade, use `pi update npm:pi-vctx`. Running `pi install` again stays on the minor version you first installed.
+
+When too little can be archived, `pi-vctx` lets Pi's built-in compaction run and says so.
+
+---
+
 ## Linking in Pi
 
-Link into Pi's global extensions directory so it auto-loads and supports `/reload` (ensure `.pi/` is in your project or global `.gitignore` so session refs under `.pi/vctx/` stay untracked):
+To work from a checkout instead, link into Pi's global extensions directory so it auto-loads and supports `/reload` (ensure `.pi/` is in your project or global `.gitignore` so session refs under `.pi/vctx/` stay untracked):
 
 ```bash
 mkdir -p ~/.pi/agent/extensions
@@ -160,6 +173,15 @@ ln -s "$PWD" ~/.omp/agent/extensions/pi-vctx
 The OMP status line leads with estimated tokens saved. On wider terminals it also shows folded outputs, pins, and warm cache reuse when available. Reuse is token-weighted across the active branch, excluding the first response with reported prompt usage. Resuming restores totals without rewriting earlier metrics. Local mode omits reuse and pricing. Run `/vctx status` for the full breakdown.
 
 Check `/vctx status` for the effective OMP threshold. Refs and metrics live under the active agent directory (normally `~/.omp/agent/vctx/`), not in each checkout. OMP keeps manual compaction, overflow retries and native fallback when folding cannot free enough space. Unless explicitly configured, speculative and idle compaction, superseded-read pruning and uneventful-result removal are off, and cache warming uses keepalive. These defaults apply in memory, not to your config file.
+
+---
+
+## Contributors
+
+Thanks to everyone who has helped improve pi-vctx:
+
+- [@drg407](https://github.com/drg407): security audits and archive hardening ([#1](https://github.com/nethangabrielb/pi-vctx/issues/1), [#3](https://github.com/nethangabrielb/pi-vctx/issues/3), [#7](https://github.com/nethangabrielb/pi-vctx/issues/7))
+- [@aj3423](https://github.com/aj3423): reported the silent compaction fallback ([#8](https://github.com/nethangabrielb/pi-vctx/issues/8))
 
 ---
 

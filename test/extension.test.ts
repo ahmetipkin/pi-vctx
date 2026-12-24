@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -496,7 +496,7 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
       const harnessC = createMockHarness({
         cwd: tempDir,
         sessionId: "compact-case-c",
-        hasUI: false,
+        hasUI: true,
         contextWindow: 40_000,
       });
       const tiny = buildFlushMessages(3, 10);
@@ -506,6 +506,8 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
         harnessC.emit("session_before_compact", { reason: "threshold", willRetry: false }),
         undefined,
       );
+      // Otherwise a slow LLM compaction looks like pi-vctx is broken (#8).
+      assert.match(harnessC.notifications.at(-1)!.message, /can free only ~\d[\d,]* tokens.*built-in compaction/);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }
@@ -515,12 +517,16 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
     const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-ext-rehydrate-"));
     try {
       const storageRoot = path.join(tempDir, ".pi", "vctx");
-      // Create an expired session older than 7 days.
+      // Create an expired session older than 7 days, plus an expired
+      // ref-less session dir (only ref-less dirs are prunable now).
       const expiredStore = new VirtualContextStore(storageRoot, "expired-session");
       expiredStore.writeRef("obs_001", "stale payload");
       const tenDaysAgo = new Date(Date.now() - 10 * 86_400_000);
       utimesSync(expiredStore.refsDir, tenDaysAgo, tenDaysAgo);
       utimesSync(expiredStore.sessionDir, tenDaysAgo, tenDaysAgo);
+      const expiredEmptyDir = path.join(storageRoot, "expired-empty-session");
+      mkdirSync(expiredEmptyDir, { recursive: true });
+      utimesSync(expiredEmptyDir, tenDaysAgo, tenDaysAgo);
 
       // Pre-existing obs_001 on disk for active session (e.g. from another branch).
       const activeStore = new VirtualContextStore(storageRoot, "sess-main");
@@ -551,8 +557,10 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
       });
 
       harness.emit("session_start", {});
-      // Expired session was pruned on session_start.
-      assert.equal(expiredStore.readRef("obs_001").found, false);
+      // Ref-less expired dir pruned on session_start; ref-bearing expired
+      // session preserved so a resume can still restore its folded handles.
+      assert.equal(existsSync(expiredEmptyDir), false);
+      assert.equal(expiredStore.readRef("obs_001").found, true);
 
       // Foreign checkpoint was ignored, and next fold must NOT overwrite obs_001 on disk!
       const { messages, toolEvents } = buildFlushMessages(18, 120);
@@ -644,6 +652,53 @@ describe("extension integration hooks (read_ref, compaction, rehydration, calibr
         } });
       });
       assert.equal(readFileSync(outside, "utf8"), "safe");
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it("runs the v2 engine only when VCTX_ENGINE=2, through flush, resume and branch switch", async () => {
+    const tempDir = mkdtempSync(path.join(tmpdir(), "pi-vctx-ext-v2-"));
+    const messages: Array<Record<string, unknown>> = [{ role: "user", content: [{ type: "text", text: "go" }], timestamp: 1 }];
+    for (let n = 1; n <= 40; n++) {
+      messages.push(
+        { role: "assistant", timestamp: n + 1, content: [{ type: "toolCall", id: `c${n}`, name: "eval", arguments: { title: `Step ${n}`, code: "x" } }] },
+        { role: "toolResult", toolCallId: `c${n}`, toolName: "eval", isError: false, timestamp: n + 1, content: [{ type: "text", text: `row ${n} of the output\n`.repeat(350) }] },
+      );
+    }
+    const options = { cwd: tempDir, sessionId: "v2", hasUI: true, ompThreshold: 60_000, contextWindow: 200_000, projectionMessages: messages };
+    try {
+      const old = createMockHarness({ ...options, sessionId: "default-engine" });
+      old.emit("context", { messages });
+      assert.equal((old.appendedEntries[0]?.data as { version: number }).version, 1);
+
+      await withEnv({ VCTX_ENGINE: "2" }, async () => {
+        const first = createMockHarness(options);
+        const sent = first.emit("context", { messages }) as { messages: Array<Record<string, unknown>> };
+        assert.ok(sent.messages.length < messages.length);
+        const entry = first.appendedEntries[0]!;
+        assert.equal((entry.data as { version: number }).version, 2);
+        const page = await first.callTool("read_ref", { id: "gen_001" });
+        assert.match(page.content[0]!.text, /Step 1/);
+        await first.runCommand("vctx", "status");
+
+        const second = createMockHarness({ ...options, branchEntries: [{ type: "custom", ...entry }] });
+        second.emit("session_start", {});
+        assert.deepEqual(second.emit("context", { messages }), sent);
+        assert.deepEqual(second.notifications.filter((n) => n.level === "warning"), []);
+
+        // The default engine must not take v2 entries for damaged checkpoints.
+        await withEnv({ VCTX_ENGINE: undefined }, async () => {
+          const back = createMockHarness({ ...options, branchEntries: [{ type: "custom", ...entry }] });
+          back.emit("session_start", {});
+          assert.deepEqual(back.notifications.filter((n) => n.level === "warning"), []);
+        });
+
+        second.setBranchEntries([]);
+        second.emit("session_tree", {});
+        second.emit("context", { messages: messages.slice(0, 5) });
+        assert.equal(second.appendedEntries.length, 0);
+      });
     } finally {
       rmSync(tempDir, { recursive: true, force: true });
     }

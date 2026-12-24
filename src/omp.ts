@@ -2,6 +2,7 @@ import path from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lookup } from "@oh-my-pi/pi-coding-agent/config/registry";
 import { registerVctx } from "./index.ts";
+import { describeOmpCall } from "./omp-capsule.ts";
 import * as presentation from "./omp-ui.ts";
 
 // OMP supplies the shared Pi hooks plus these host-specific capabilities.
@@ -36,13 +37,19 @@ export default function ompVctxExtension(pi: OmpAPI): void {
     thresholdTokens: undefined as number | undefined,
     thresholdCompaction: false,
     presentation,
+    describeCall: describeOmpCall,
   };
   // A breakdown counts the whole session, so only request it on startup/model changes.
   let modelKey: string | undefined;
   const refreshBudget = async (_event: unknown, ctx: ExtensionContext) => {
     const key = `${ctx.model?.provider}/${ctx.model?.id}/${ctx.model?.contextWindow}`;
     if (modelKey === key) return;
-    const breakdown = await (ctx as OmpContext).getContextBreakdown();
+    let breakdown: Awaited<ReturnType<OmpContext["getContextBreakdown"]>>;
+    try {
+      breakdown = await (ctx as OmpContext).getContextBreakdown();
+    } catch {
+      // A missing or failing breakdown leaves the model's own window in charge. The next event tries again.
+    }
     runtime.thresholdTokens = breakdown?.thresholdTokens;
     modelKey = breakdown ? key : undefined;
   };

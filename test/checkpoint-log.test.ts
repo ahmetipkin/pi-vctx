@@ -105,7 +105,7 @@ describe("checkpoint log", () => {
     assert.ok(isFullCheckpoint(entriesFor([stateWith(1)], log)[0]));
   });
 
-  for (const [name, replacement] of [["missing", []], ["unreadable", [{ version: 2, id: "x" }]]] as const) {
+  for (const [name, replacement] of [["missing", []], ["unreadable", [{ version: 1, kind: "delta", id: "x" }]]] as const) {
     it(`reports a ${name} entry, keeps the rest and repairs itself with a full checkpoint`, () => {
       const entries = entriesFor([stateWith(2), stateWith(4), stateWith(6)]);
       entries.splice(1, 1, ...replacement);
@@ -131,6 +131,19 @@ describe("checkpoint log", () => {
     const branch = [...parent, ...entriesFor(states, log)];
     assert.ok(isFullCheckpoint(branch[2]));
     assert.deepEqual(new CheckpointLog().restore(branch, "fork"), { checkpoint: states[1], damaged: false });
+  });
+
+  it("skips entries of the v2 engine without reporting damage", () => {
+    const generation = { version: 2, sessionId: "s", generation: { id: "gen_001", segments: [], refIds: [] } };
+    const log = new CheckpointLog();
+    const [full, delta] = entriesFor([stateWith(2), stateWith(4)]);
+    const entries = [generation, full, generation, delta, generation];
+    assert.deepEqual(log.restore(entries, "s"), { checkpoint: stateWith(4), damaged: false });
+
+    entries.push(...entriesFor([stateWith(5)], log));
+    assert.ok(isCheckpointDelta(entries.at(-1)));
+    assert.deepEqual(new CheckpointLog().restore(entries, "s"), { checkpoint: stateWith(5), damaged: false });
+    assert.deepEqual(new CheckpointLog().restore([generation], "s"), { checkpoint: undefined, damaged: false });
   });
 
   it("keeps building on the last saved entry when appending fails", () => {

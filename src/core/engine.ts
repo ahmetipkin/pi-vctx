@@ -15,6 +15,7 @@ import {
   VirtualContextStore,
 } from "./store.ts";
 import type {
+  ContextEngine,
   EmergencyFoldEstimate,
   EngineCheckpoint,
   EngineConfig,
@@ -185,7 +186,7 @@ function extractToolCallInputsFromMessages(
   return map;
 }
 
-export class VirtualContextEngine {
+export class VirtualContextEngine implements ContextEngine {
   readonly config: EngineConfig;
   readonly store: VirtualContextStore;
 
@@ -347,12 +348,20 @@ export class VirtualContextEngine {
     };
   }
 
-  pageInAndPin(refId: string, startLine?: number, endLine?: number): PageInResult {
+  pageInAndPin(
+    refId: string,
+    startLine?: number,
+    endLine?: number,
+    startByteOffset?: number,
+  ): PageInResult {
     const trimmed = refId.trim();
     const maxBytes = this.config.maxReadRefBytes > 0 ? this.config.maxReadRefBytes : undefined;
 
     if (trimmed === "manifest") {
-      const formatted = this.store.formatManifest(this.manifest, startLine, endLine, { maxBytes });
+      const formatted = this.store.formatManifest(this.manifest, startLine, endLine, {
+        maxBytes,
+        startByteOffset,
+      });
       const rangeHeader =
         startLine !== undefined || endLine !== undefined || formatted.truncated
           ? `[L2 Manifest | lines ${formatted.startLine}-${formatted.endLine} of ${formatted.totalLines}]\n`
@@ -367,11 +376,15 @@ export class VirtualContextEngine {
         faultRecorded: false,
         truncated: formatted.truncated,
         nextStartLine: formatted.nextStartLine,
+        nextByteOffset: formatted.nextByteOffset,
       };
     }
 
     const ref = this.refs[trimmed];
-    const readResult = this.store.readRef(trimmed, startLine, endLine, { maxBytes });
+    const readResult = this.store.readRef(trimmed, startLine, endLine, {
+      maxBytes,
+      startByteOffset,
+    });
     if (!readResult.found) {
       return {
         found: false,
@@ -414,6 +427,7 @@ export class VirtualContextEngine {
       faultRecorded,
       truncated: readResult.truncated,
       nextStartLine: readResult.nextStartLine,
+      nextByteOffset: readResult.nextByteOffset,
       checkpoint: pinned ? this.exportCheckpoint() : undefined,
     };
   }
@@ -583,11 +597,21 @@ export class VirtualContextEngine {
 
   private formatTruncationFooter(
     refId: string,
-    result: { truncated?: boolean; startLine: number; endLine: number; totalLines: number; nextStartLine?: number },
+    result: {
+      truncated?: boolean;
+      startLine: number;
+      endLine: number;
+      totalLines: number;
+      nextStartLine?: number;
+      nextByteOffset?: number;
+    },
     maxBytes?: number,
   ): string {
     if (!result.truncated || !maxBytes) {
       return "";
+    }
+    if (result.nextByteOffset !== undefined && result.nextStartLine !== undefined) {
+      return `\n[... truncated at ${formatByteSize(maxBytes)} | Call read_ref("${refId}", startLine=${result.nextStartLine}, startByteOffset=${result.nextByteOffset}) for remaining bytes]`;
     }
     if (result.nextStartLine !== undefined) {
       return `\n[... truncated at ${formatByteSize(maxBytes)} | Call read_ref("${refId}", startLine=${result.nextStartLine}) for remaining lines]`;

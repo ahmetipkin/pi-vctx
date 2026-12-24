@@ -1,3 +1,5 @@
+import type { VirtualContextStore } from "./store.ts";
+
 export type GateMode = "auto" | "api" | "local";
 export type ResolvedGateMode = "api" | "local";
 
@@ -108,7 +110,9 @@ export interface EngineCheckpoint extends FoldedState {
 
 /** What changed since the checkpoint entry `base`. Maps and lists hold only new or changed items. */
 export interface CheckpointDelta {
-  version: 2;
+  version: 1;
+  /** Tells a change from a full checkpoint. The version is that of the engine, and 2 is the generational one. */
+  kind: "delta";
   id: string;
   base: string;
   sessionId: string;
@@ -187,7 +191,7 @@ export interface ProjectMessagesResult<TMessage extends VctxMessageLike> {
   foldedInBatch: number;
   reclaimedTokens: number;
   gateDecision: GateDecision;
-  checkpoint?: EngineCheckpoint;
+  checkpoint?: AnyCheckpoint;
 }
 
 export interface EmergencyFoldEstimate {
@@ -203,7 +207,7 @@ export interface ForceBatchFoldResult<TMessage extends VctxMessageLike> {
   didFlush: boolean;
   foldedCount: number;
   reclaimedTokens: number;
-  checkpoint?: EngineCheckpoint;
+  checkpoint?: AnyCheckpoint;
 }
 
 export interface PageInResult {
@@ -217,7 +221,8 @@ export interface PageInResult {
   faultRecorded: boolean;
   truncated?: boolean;
   nextStartLine?: number;
-  checkpoint?: EngineCheckpoint;
+  nextByteOffset?: number;
+  checkpoint?: AnyCheckpoint;
 }
 
 export interface EngineStats {
@@ -230,6 +235,57 @@ export interface EngineStats {
   faultCount: number;
   tokensSavedTotal: number;
   pinnedArtifacts: string[];
+}
+
+/** A run of messages replaced by one read_ref call and its result. */
+export interface GenerationSegment {
+  first: string;
+  last: string;
+  count: number;
+  replacement: VctxMessageLike[];
+}
+
+/** One flush. Never changes once written, which is what keeps the prefix cached. */
+export interface Generation {
+  id: string;
+  segments: GenerationSegment[];
+  refIds: string[];
+  /** Results whose output now lives only on disk. */
+  results: number;
+  saved: number;
+  /** Key of the newest message when this generation was cut. */
+  flushedAt: string;
+}
+
+export interface GenerationCheckpoint {
+  version: 2;
+  sessionId: string;
+  generation: Generation;
+}
+
+export type AnyCheckpoint = EngineCheckpoint | GenerationCheckpoint;
+
+/** Host hook: one line on what a call did, from metadata the core cannot know about. */
+export type CallDescriber = (
+  call: { name: string; arguments: Record<string, unknown>; intent?: string },
+  result: VctxMessageLike | undefined,
+) => string | undefined;
+
+/** What a host adapter needs from an engine. */
+export interface ContextEngine {
+  readonly config: EngineConfig;
+  readonly store: VirtualContextStore;
+  recordAndWrapToolResult(input: RecordToolResultInput): RecordToolResultOutput;
+  projectMessages<T extends VctxMessageLike>(messages: readonly T[], runtime: RuntimeContextInfo): ProjectMessagesResult<T>;
+  pageInAndPin(refId: string, startLine?: number, endLine?: number, startByteOffset?: number): PageInResult;
+  canEmergencyFold<T extends VctxMessageLike>(messages: readonly T[], runtime: RuntimeContextInfo): EmergencyFoldEstimate;
+  forceBatchFold<T extends VctxMessageLike>(messages: readonly T[], runtime: RuntimeContextInfo): ForceBatchFoldResult<T>;
+  unpinArtifact(artifactKey: string): boolean;
+  getPinnedArtifacts(): string[];
+  getManifestText(): string;
+  getStats(): EngineStats;
+  exportCheckpoint(): AnyCheckpoint | undefined;
+  restoreFromCheckpoints(entries: readonly unknown[]): boolean;
 }
 
 export interface MeterSnapshotInput {
