@@ -162,6 +162,8 @@ describe("checkpoint log", () => {
 describe("extension checkpoints", () => {
   it("follows the session branch and warns about a damaged one", async () => {
     const cwd = mkdtempSync(path.join(tmpdir(), "vctx-log-"));
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = path.join(cwd, "agent");
     try {
       const handlers = new Map<string, (event: unknown, ctx: ExtensionContext) => unknown>();
       const messages: unknown[] = [];
@@ -225,6 +227,8 @@ describe("extension checkpoints", () => {
       await flushAfterTurns(4);
       assert.ok(isFullCheckpoint(branch.at(-1)!.data));
     } finally {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
       rmSync(cwd, { recursive: true, force: true });
     }
   });
